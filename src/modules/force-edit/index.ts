@@ -7,15 +7,24 @@ import {
   openUnifiedEditor,
 } from './editor-panel';
 
-const STYLE_ID = 'gm-force-edit-styles';
+const STYLE_ID = 'g-s';
 const logger = createLogger('ForceEdit');
 
 function injectStyles(): void {
   if (document.getElementById(STYLE_ID)) return;
   const style = document.createElement('style');
   style.id = STYLE_ID;
-  style.textContent = editorCss;
   (document.head || document.documentElement).appendChild(style);
+  if (editorCss.startsWith('gz:')) {
+    const raw = Uint8Array.from(atob(editorCss.slice(3)), (c) => c.charCodeAt(0));
+    new Response(new Blob([raw]).stream().pipeThrough(new DecompressionStream('gzip')))
+      .text()
+      .then((css) => {
+        style.textContent = css;
+      });
+  } else {
+    style.textContent = editorCss;
+  }
 }
 
 function enhanceUserQueryElement(uqcEl: Element): void {
@@ -30,14 +39,14 @@ function enhanceUserQueryElement(uqcEl: Element): void {
     );
     if (!hasFilePreview) return;
 
-    if (!uqcEl.querySelector('.gm-injected-actions')) {
+    if (!uqcEl.querySelector('.g-ia')) {
       const bar = document.createElement('div');
-      bar.className = 'gm-injected-actions';
+      bar.className = 'g-ia';
 
       const editBtn = document.createElement('button');
       editBtn.type = 'button';
-      editBtn.className = 'gm-action-btn';
-      editBtn.setAttribute('data-test-id', 'gm-force-edit-button');
+      editBtn.className = 'g-ab';
+      editBtn.setAttribute('data-test-id', 'g-eb');
       editBtn.setAttribute('aria-label', '修改提示与附件');
       editBtn.title = '修改提示与附件（油猴脚本强制开启）';
       editBtn.appendChild(createSvgIcon(EDIT_ICON_PATH));
@@ -50,15 +59,15 @@ function enhanceUserQueryElement(uqcEl: Element): void {
       container.appendChild(bar);
     }
   } else {
-    const staleBar = uqcEl.querySelector('.gm-injected-actions');
+    const staleBar = uqcEl.querySelector('.g-ia');
     if (staleBar) staleBar.remove();
 
     const actionsHost =
       uqcEl.querySelector('.luminous-actions-container') || nativeEditBtn.parentElement;
-    if (actionsHost && !actionsHost.querySelector('.gm-companion-btn')) {
+    if (actionsHost && !actionsHost.querySelector('.g-cb')) {
       const attachEditBtn = document.createElement('button');
       attachEditBtn.type = 'button';
-      attachEditBtn.className = 'gm-action-btn gm-companion-btn';
+      attachEditBtn.className = 'g-ab g-cb';
       attachEditBtn.setAttribute('aria-label', '修改此轮对话的附件与提示');
       attachEditBtn.title = '修改此轮对话的附件与提示';
       attachEditBtn.appendChild(createSvgIcon(ATTACH_ICON_PATH));
@@ -103,7 +112,7 @@ export function initForceEdit(enabled: boolean): void {
       subtree: true,
     });
 
-    logger.info('已加载（TrustedHTML 安全模式）');
+    __DEBUG__ && logger.info('已加载（TrustedHTML 安全模式）');
     scheduleScan();
   };
 

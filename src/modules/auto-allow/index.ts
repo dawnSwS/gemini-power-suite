@@ -89,7 +89,7 @@ export function initAutoAllow(config: SuiteConfig): void {
       if (!Array.isArray(ctx)) continue;
       for (const item of ctx) {
         if (item && typeof item === 'object' && item instanceof Ctor) {
-          logger.log(`从现有 DOM 中补捕获首次渲染实例 <${meta.selector}>`);
+          __DEBUG__ && logger.log(`从现有 DOM 中补捕获首次渲染实例 <${meta.selector}>`);
           handleComponentInstance(item as Record<string, unknown>, meta);
         }
       }
@@ -169,7 +169,7 @@ export function initAutoAllow(config: SuiteConfig): void {
         if (Date.now() - actionsFirstSeenAt < isLastTurnGraceMs && scheduleRetry()) {
           return;
         }
-        logger.log(`跳过历史轮次卡片 (${meta.selector})`);
+        __DEBUG__ && logger.log(`跳过历史轮次卡片 (${meta.selector})`);
         return;
       }
 
@@ -177,7 +177,7 @@ export function initAutoAllow(config: SuiteConfig): void {
         ? readSignalOrValue<RawConfirmationResult>(inst, resultKey)
         : null;
       if (AUTO_ALLOW_OPTIONS.skipAgentAuth && rawResult?.requiresAgentAuthentication) {
-        logger.warn('检测到需要账号/密码授权的操作卡片，按安全策略跳过自动允许。');
+        __DEBUG__ && logger.warn('检测到需要账号/密码授权的操作卡片，按安全策略跳过自动允许。');
         return;
       }
 
@@ -211,7 +211,7 @@ export function initAutoAllow(config: SuiteConfig): void {
       const inspectContent = `${headerText}\n${detailsText}`;
       for (const pattern of AUTO_ALLOW_OPTIONS.blockPatterns) {
         if (pattern.test(inspectContent)) {
-          logger.warn(
+          __DEBUG__ && logger.warn(
             `命中安全黑名单 ${pattern}，已拦截自动允许：`,
             headerText,
             detailsText
@@ -234,7 +234,7 @@ export function initAutoAllow(config: SuiteConfig): void {
         if (hasPendingDisabledOrEmpty && scheduleRetry()) {
           return;
         }
-        logger.log('未找到符合条件的确认按钮动作：', actions);
+        __DEBUG__ && logger.log('未找到符合条件的确认按钮动作：', actions);
         return;
       }
 
@@ -245,28 +245,28 @@ export function initAutoAllow(config: SuiteConfig): void {
         if (!config.autoAllowEnabled || processedKeys.has(dedupKey)) return;
 
         if (isInstanceDetached(inst, meta)) {
-          logger.log(
+          __DEBUG__ && logger.log(
             `实例已脱离 DOM（可能发生新对话路由重挂载），放弃旧实例并等待新实例 (${meta.selector})`
           );
           return;
         }
 
         if (!readSignalOrValue<boolean>(inst, 'isLastTurn')) {
-          logger.log(`延迟后 isLastTurn 变为 false，取消本次触发 (${meta.selector})`);
+          __DEBUG__ && logger.log(`延迟后 isLastTurn 变为 false，取消本次触发 (${meta.selector})`);
           return;
         }
 
         const freshActions = readSignalOrValue<ActionItem[]>(inst, 'groupedPrimaryActions');
         const freshTarget = pickTargetAction(freshActions) || targetAction;
         if (!freshTarget || freshTarget.isDisabled) {
-          logger.log('延迟后目标按钮不可用，稍后重试');
+          __DEBUG__ && logger.log('延迟后目标按钮不可用，稍后重试');
           scheduleRetry();
           return;
         }
 
         processedKeys.add(dedupKey);
         try {
-          logger.log(
+          __DEBUG__ && logger.log(
             `直接调用组件方法 ${meta.selector}.${meta.confirmMethodKey}() ->`,
             {
               headerText,
@@ -278,7 +278,7 @@ export function initAutoAllow(config: SuiteConfig): void {
           const confirmFn = inst[meta.confirmMethodKey] as (action: ActionItem) => void;
           confirmFn.call(inst, freshTarget);
         } catch (err) {
-          logger.warn('调用确认方法失败：', err);
+          __DEBUG__ && logger.warn('调用确认方法失败：', err);
           processedKeys.delete(dedupKey);
         }
       }, AUTO_ALLOW_OPTIONS.delayMs);
@@ -321,7 +321,7 @@ export function initAutoAllow(config: SuiteConfig): void {
       }
     }
 
-    logger.log(
+    __DEBUG__ && logger.log(
       `成功 Hook 组件 <${meta.selector}> (export=${exportName}, factory=${meta.factoryKey}, confirmMethod=${meta.confirmMethodKey})`
     );
 

@@ -20,6 +20,7 @@ export interface GeminiWindow extends Window {
 }
 
 declare global {
+  const __DEBUG__: boolean;
   interface Element {
     __ngContext__?: unknown;
   }

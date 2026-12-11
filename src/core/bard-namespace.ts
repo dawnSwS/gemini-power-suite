@@ -22,7 +22,7 @@ function notifyAllExports(ns: NamespaceObj): void {
     try {
       listener(ns);
     } catch (err) {
-      logger.warn('命名空间扫描监听器异常:', err);
+      __DEBUG__ && logger.warn('命名空间扫描监听器异常:', err);
     }
   }
   for (const key of Object.keys(ns)) {
@@ -31,7 +31,7 @@ function notifyAllExports(ns: NamespaceObj): void {
       try {
         listener(val, key, ns);
       } catch (err) {
-        logger.warn(`导出监听异常 (${key}):`, err);
+        __DEBUG__ && logger.warn(`导出监听异常 (${key}):`, err);
       }
     }
   }
@@ -57,14 +57,14 @@ function wrapNamespace(targetObj: NamespaceObj): NamespaceObj {
             try {
               listener(currentVal, prop, target);
             } catch (err) {
-              logger.warn(`Proxy 导出监听异常 (${prop}):`, err);
+              __DEBUG__ && logger.warn(`Proxy 导出监听异常 (${prop}):`, err);
             }
           }
           for (const listener of scanListeners) {
             try {
               listener(target);
             } catch (err) {
-              logger.warn('Proxy 命名空间监听器异常:', err);
+              __DEBUG__ && logger.warn('Proxy 命名空间监听器异常:', err);
             }
           }
         });
@@ -100,9 +100,9 @@ export function ensureBardNamespaceHook(): void {
         nsRef = wrapNamespace(v);
       },
     });
-    logger.log('已安装 window.default_BardChatUi 统一命名空间拦截器');
+    __DEBUG__ && logger.log('已安装 window.default_BardChatUi 统一命名空间拦截器');
   } catch (err) {
-    logger.warn('defineProperty 劫持 default_BardChatUi 失败，降级为定时扫描:', err);
+    __DEBUG__ && logger.warn('defineProperty 劫持 default_BardChatUi 失败，降级为定时扫描:', err);
     const timer = setInterval(() => {
       if (pageWin.default_BardChatUi) {
         rawNsTarget = pageWin.default_BardChatUi;
@@ -121,7 +121,7 @@ export function onNamespaceExport(listener: ExportListener): void {
       try {
         listener(rawNsTarget[key], key, rawNsTarget);
       } catch (err) {
-        logger.warn(`初始导出监听异常 (${key}):`, err);
+        __DEBUG__ && logger.warn(`初始导出监听异常 (${key}):`, err);
       }
     }
   }
@@ -134,7 +134,7 @@ export function onNamespaceScan(listener: NamespaceScanListener): void {
     try {
       listener(rawNsTarget);
     } catch (err) {
-      logger.warn('初始命名空间监听异常:', err);
+      __DEBUG__ && logger.warn('初始命名空间监听异常:', err);
     }
   }
 }

@@ -119,7 +119,7 @@ function findUserQueryContext(uqcEl: Element): UserQueryContext | null {
   }
 
   if (queue.length === 0) {
-    logger.warn('未能从 DOM 读取到 LView', {
+    __DEBUG__ && logger.warn('未能从 DOM 读取到 LView', {
       uqcCtx: uqcEl.__ngContext__,
       hasDefaultNs: !!getBardNamespace(),
     });
@@ -160,7 +160,7 @@ function findUserQueryContext(uqcEl: Element): UserQueryContext | null {
   }
 
   if (!fallbackMatch) {
-    logger.warn('遍历 LView 后未匹配到 user-query-content 组件实例', {
+    __DEBUG__ && logger.warn('遍历 LView 后未匹配到 user-query-content 组件实例', {
       visitedCount: visited.size,
     });
   }
@@ -246,7 +246,7 @@ function resendTurnWithPatch(
 }
 
 export function openUnifiedEditor(uqcEl: Element): void {
-  const existing = uqcEl.querySelector('.gm-editor-panel');
+  const existing = uqcEl.querySelector('.g-ep');
   if (existing) {
     existing.remove();
     return;
@@ -274,17 +274,17 @@ export function openUnifiedEditor(uqcEl: Element): void {
   }));
 
   const panel = document.createElement('div');
-  panel.className = 'gm-editor-panel';
+  panel.className = 'g-ep';
 
   const header = document.createElement('div');
-  header.className = 'gm-editor-header';
+  header.className = 'g-eh';
   header.textContent = '修改提示与附件（支持拖放或粘贴图片/文件）';
 
   const filesListEl = document.createElement('div');
-  filesListEl.className = 'gm-files-list';
+  filesListEl.className = 'g-fl';
 
   const textarea = document.createElement('textarea');
-  textarea.className = 'gm-editor-textarea';
+  textarea.className = 'g-ta';
   textarea.placeholder = '输入新的提示词（可选：若保留了至少 1 个附件，此处可留空）';
   textarea.value = currentText;
 
@@ -294,17 +294,17 @@ export function openUnifiedEditor(uqcEl: Element): void {
   fileInput.style.display = 'none';
 
   const statusEl = document.createElement('div');
-  statusEl.className = 'gm-status-msg';
+  statusEl.className = 'g-sm';
 
   const footer = document.createElement('div');
-  footer.className = 'gm-editor-footer';
+  footer.className = 'g-ef';
 
   const leftTools = document.createElement('div');
-  leftTools.className = 'gm-editor-left-tools';
+  leftTools.className = 'g-lt';
 
   const addFileBtn = document.createElement('button');
   addFileBtn.type = 'button';
-  addFileBtn.className = 'gm-btn gm-btn-secondary';
+  addFileBtn.className = 'g-b g-bs';
   const addFileLabel = document.createElement('span');
   addFileLabel.textContent = '添加/替换文件';
   addFileBtn.append(createSvgIcon(ATTACH_ICON_PATH), addFileLabel);
@@ -312,7 +312,7 @@ export function openUnifiedEditor(uqcEl: Element): void {
 
   const clearFilesBtn = document.createElement('button');
   clearFilesBtn.type = 'button';
-  clearFilesBtn.className = 'gm-btn gm-btn-secondary';
+  clearFilesBtn.className = 'g-b g-bs';
   clearFilesBtn.textContent = '清空附件';
   clearFilesBtn.addEventListener('click', () => {
     fileItems.length = 0;
@@ -323,17 +323,17 @@ export function openUnifiedEditor(uqcEl: Element): void {
   leftTools.append(addFileBtn, clearFilesBtn);
 
   const rightTools = document.createElement('div');
-  rightTools.className = 'gm-editor-right-tools';
+  rightTools.className = 'g-rt';
 
   const cancelBtn = document.createElement('button');
   cancelBtn.type = 'button';
-  cancelBtn.className = 'gm-btn gm-btn-secondary';
+  cancelBtn.className = 'g-b g-bs';
   cancelBtn.textContent = '取消';
   cancelBtn.addEventListener('click', () => panel.remove());
 
   const submitBtn = document.createElement('button');
   submitBtn.type = 'button';
-  submitBtn.className = 'gm-btn gm-btn-primary';
+  submitBtn.className = 'g-b g-bp';
   submitBtn.textContent = '更新并重新生成';
 
   rightTools.append(cancelBtn, submitBtn);
@@ -358,7 +358,7 @@ export function openUnifiedEditor(uqcEl: Element): void {
 
     for (const item of fileItems) {
       const chip = document.createElement('div');
-      chip.className = 'gm-file-chip';
+      chip.className = 'g-fc';
 
       const f = item.data;
       const thumbUrl = f.thumbnailUrl || f.previewUrl || (f.fileType === 1 ? f.url : '');
@@ -369,26 +369,26 @@ export function openUnifiedEditor(uqcEl: Element): void {
         chip.appendChild(img);
       } else {
         const extBadge = document.createElement('span');
-        extBadge.className = 'gm-file-chip-icon';
+        extBadge.className = 'g-fi';
         const ext = (f.filename || 'FILE').split('.').pop()?.slice(0, 4).toUpperCase() || 'FILE';
         extBadge.textContent = ext;
         chip.appendChild(extBadge);
       }
 
       const nameEl = document.createElement('span');
-      nameEl.className = 'gm-file-chip-name';
+      nameEl.className = 'g-fn';
       nameEl.title = f.filename || '未命名文件';
       nameEl.textContent = f.filename || '未命名文件';
       chip.appendChild(nameEl);
 
       if (item.status === 'uploading') {
         const st = document.createElement('span');
-        st.className = 'gm-file-chip-status';
+        st.className = 'g-fs';
         st.textContent = '上传中…';
         chip.appendChild(st);
       } else if (item.status === 'error') {
         const st = document.createElement('span');
-        st.className = 'gm-file-chip-status';
+        st.className = 'g-fs';
         st.style.color = '#d93025';
         st.textContent = '失败';
         st.title = item.error;
@@ -397,7 +397,7 @@ export function openUnifiedEditor(uqcEl: Element): void {
 
       const removeBtn = document.createElement('button');
       removeBtn.type = 'button';
-      removeBtn.className = 'gm-file-chip-remove';
+      removeBtn.className = 'g-fr';
       removeBtn.title = '移除此附件';
       removeBtn.textContent = '×';
       removeBtn.addEventListener('click', () => {
@@ -454,12 +454,12 @@ export function openUnifiedEditor(uqcEl: Element): void {
 
   panel.addEventListener('dragover', (e) => {
     e.preventDefault();
-    panel.classList.add('gm-drag-over');
+    panel.classList.add('g-do');
   });
-  panel.addEventListener('dragleave', () => panel.classList.remove('gm-drag-over'));
+  panel.addEventListener('dragleave', () => panel.classList.remove('g-do'));
   panel.addEventListener('drop', (e) => {
     e.preventDefault();
-    panel.classList.remove('gm-drag-over');
+    panel.classList.remove('g-do');
     if (e.dataTransfer?.files && e.dataTransfer.files.length > 0) {
       void handleNewFiles(e.dataTransfer.files);
     }

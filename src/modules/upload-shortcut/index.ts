@@ -24,7 +24,7 @@ function patchWizGlobalData(data: Record<string, unknown>): Record<string, unkno
     const patched = patchFlagJsonString(data[TARGET_KEY] as string);
     if (patched !== data[TARGET_KEY]) {
       data[TARGET_KEY] = patched;
-      logger.log(`已开启上传快捷键 Flag (${FLAG_ID})`);
+      __DEBUG__ && logger.log(`已开启上传快捷键 Flag (${FLAG_ID})`);
       return data;
     }
   }
@@ -36,7 +36,7 @@ function patchWizGlobalData(data: Record<string, unknown>): Record<string, unkno
       const patched = patchFlagJsonString(val);
       if (patched !== val) {
         data[key] = patched;
-        logger.log(`通过兜底字段 ${key} 开启上传快捷键 Flag (${FLAG_ID})`);
+        __DEBUG__ && logger.log(`通过兜底字段 ${key} 开启上传快捷键 Flag (${FLAG_ID})`);
         break;
       }
     }

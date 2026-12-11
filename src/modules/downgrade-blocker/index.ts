@@ -38,8 +38,8 @@ export function initDowngradeBlocker(config: SuiteConfig): void {
   function log(type: string, detail: unknown, trace = false): void {
     state.logs.push({ ts: new Date().toISOString(), type, detail });
     if (state.logs.length > 300) state.logs.shift();
-    console.log(`[GeminiBlocker][${type}]`, detail);
-    if (trace) console.trace(`[GeminiBlocker][TRACE][${type}]`);
+    __DEBUG__ && console.log(`[GeminiBlocker][${type}]`, detail);
+    if (__DEBUG__ && trace) console.trace(`[GeminiBlocker][TRACE][${type}]`);
   }
 
   function isBlockedReason(reason: number | undefined, inQoa: number): boolean {

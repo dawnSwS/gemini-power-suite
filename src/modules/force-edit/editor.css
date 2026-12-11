@@ -1,4 +1,4 @@
-.gm-injected-actions {
+.g-ia {
   display: flex;
   justify-content: flex-end;
   align-items: center;
@@ -8,12 +8,12 @@
   opacity: 0.65;
   transition: opacity 0.2s ease;
 }
-user-query-content:hover .gm-injected-actions,
-user-query:hover .gm-injected-actions,
-.gm-injected-actions:focus-within {
+user-query-content:hover .g-ia,
+user-query:hover .g-ia,
+.g-ia:focus-within {
   opacity: 1;
 }
-.gm-action-btn {
+.g-ab {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -30,29 +30,29 @@ user-query:hover .gm-injected-actions,
   font-size: 13px;
   transition: background-color 0.15s ease, color 0.15s ease;
 }
-.gm-action-btn:hover {
+.g-ab:hover {
   background: var(--lumi-sys-color-states--hover-on-surface, rgba(128, 128, 128, 0.14));
   color: var(--lumi-sys-color--on-surface, var(--gem-sys-color--on-surface, #1f1f1f));
 }
-.gm-action-btn svg,
-.gm-btn svg {
+.g-ab svg,
+.g-b svg {
   width: 18px;
   height: 18px;
   fill: currentColor;
   flex-shrink: 0;
 }
-.gm-companion-btn {
+.g-cb {
   opacity: 0;
   transition: opacity 0.2s ease, background-color 0.15s ease;
 }
-user-query-content:hover .gm-companion-btn,
-user-query:hover .gm-companion-btn,
-.luminous-actions-container:focus-within .gm-companion-btn,
-.action-button-container:focus-within .gm-companion-btn {
+user-query-content:hover .g-cb,
+user-query:hover .g-cb,
+.luminous-actions-container:focus-within .g-cb,
+.action-button-container:focus-within .g-cb {
   opacity: 1;
 }
 
-.gm-editor-panel {
+.g-ep {
   width: 100%;
   max-width: 560px;
   margin: 8px 0 8px auto;
@@ -65,11 +65,11 @@ user-query:hover .gm-companion-btn,
   font-family: "Google Sans Flex", "Google Sans", system-ui, sans-serif;
   box-shadow: 0 4px 16px rgba(0, 0, 0, 0.08);
 }
-.gm-editor-panel.gm-drag-over {
+.g-ep.g-do {
   border-color: var(--gem-sys-color--primary, #1a73e8);
   box-shadow: 0 0 0 2px rgba(26, 115, 232, 0.25);
 }
-.gm-editor-header {
+.g-eh {
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -78,13 +78,13 @@ user-query:hover .gm-companion-btn,
   font-weight: 500;
   color: var(--lumi-sys-color--on-surface-variant, var(--gem-sys-color--on-surface-variant, #5f6368));
 }
-.gm-files-list {
+.g-fl {
   display: flex;
   flex-wrap: wrap;
   gap: 8px;
   margin-bottom: 10px;
 }
-.gm-file-chip {
+.g-fc {
   display: inline-flex;
   align-items: center;
   gap: 6px;
@@ -95,14 +95,14 @@ user-query:hover .gm-companion-btn,
   border: 1px solid var(--lumi-sys-color--on-surface-low, rgba(128, 128, 128, 0.22));
   font-size: 12px;
 }
-.gm-file-chip img {
+.g-fc img {
   width: 28px;
   height: 28px;
   border-radius: 6px;
   object-fit: cover;
   flex-shrink: 0;
 }
-.gm-file-chip-icon {
+.g-fi {
   width: 24px;
   height: 24px;
   border-radius: 6px;
@@ -114,19 +114,19 @@ user-query:hover .gm-companion-btn,
   font-weight: 600;
   flex-shrink: 0;
 }
-.gm-file-chip-name {
+.g-fn {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
   flex: 1;
   min-width: 0;
 }
-.gm-file-chip-status {
+.g-fs {
   font-size: 11px;
   opacity: 0.75;
   flex-shrink: 0;
 }
-.gm-file-chip-remove {
+.g-fr {
   border: none;
   background: transparent;
   color: inherit;
@@ -137,11 +137,11 @@ user-query:hover .gm-companion-btn,
   border-radius: 50%;
   opacity: 0.7;
 }
-.gm-file-chip-remove:hover {
+.g-fr:hover {
   opacity: 1;
   background: rgba(128, 128, 128, 0.2);
 }
-.gm-editor-textarea {
+.g-ta {
   width: 100%;
   min-height: 68px;
   max-height: 240px;
@@ -157,10 +157,10 @@ user-query:hover .gm-companion-btn,
   line-height: 1.5;
   outline: none;
 }
-.gm-editor-textarea:focus {
+.g-ta:focus {
   border-color: var(--gem-sys-color--primary, #1a73e8);
 }
-.gm-editor-footer {
+.g-ef {
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -168,17 +168,17 @@ user-query:hover .gm-companion-btn,
   gap: 8px;
   margin-top: 10px;
 }
-.gm-editor-left-tools {
+.g-lt {
   display: flex;
   align-items: center;
   gap: 6px;
 }
-.gm-editor-right-tools {
+.g-rt {
   display: flex;
   align-items: center;
   gap: 8px;
 }
-.gm-btn {
+.g-b {
   height: 34px;
   padding: 0 14px;
   border-radius: 9999px;
@@ -192,25 +192,25 @@ user-query:hover .gm-companion-btn,
   gap: 6px;
   transition: opacity 0.15s ease, background-color 0.15s ease;
 }
-.gm-btn:disabled {
+.g-b:disabled {
   opacity: 0.45;
   cursor: not-allowed;
 }
-.gm-btn-secondary {
+.g-bs {
   background: rgba(128, 128, 128, 0.14);
   color: inherit;
 }
-.gm-btn-secondary:hover:not(:disabled) {
+.g-bs:hover:not(:disabled) {
   background: rgba(128, 128, 128, 0.24);
 }
-.gm-btn-primary {
+.g-bp {
   background: var(--gem-sys-color--primary, #1a73e8);
   color: var(--gem-sys-color--on-primary, #ffffff);
 }
-.gm-btn-primary:hover:not(:disabled) {
+.g-bp:hover:not(:disabled) {
   opacity: 0.9;
 }
-.gm-status-msg {
+.g-sm {
   margin-top: 8px;
   font-size: 12px;
   color: var(--gem-sys-color--error, #d93025);

@@ -5,20 +5,14 @@ export interface Logger {
   error: (...args: unknown[]) => void;
 }
 
+const noop = () => {};
+
 export function createLogger(tag: string, debug = true): Logger {
   const prefix = `[GeminiSuite][${tag}]`;
   return {
-    log: (...args: unknown[]) => {
-      if (debug) console.log(prefix, ...args);
-    },
-    info: (...args: unknown[]) => {
-      console.info(prefix, ...args);
-    },
-    warn: (...args: unknown[]) => {
-      console.warn(prefix, ...args);
-    },
-    error: (...args: unknown[]) => {
-      console.error(prefix, ...args);
-    },
+    log: __DEBUG__ && debug ? (...args: unknown[]) => console.log(prefix, ...args) : noop,
+    info: __DEBUG__ ? (...args: unknown[]) => console.info(prefix, ...args) : noop,
+    warn: __DEBUG__ ? (...args: unknown[]) => console.warn(prefix, ...args) : noop,
+    error: (...args: unknown[]) => console.error(prefix, ...args),
   };
 }

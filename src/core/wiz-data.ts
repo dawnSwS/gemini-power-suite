@@ -15,7 +15,7 @@ function applyPatchers(data: Record<string, unknown>): Record<string, unknown> {
     try {
       current = patcher(current) || current;
     } catch (err) {
-      logger.warn('执行 WIZ_global_data 补丁失败:', err);
+      __DEBUG__ && logger.warn('执行 WIZ_global_data 补丁失败:', err);
     }
   }
   return current;
@@ -41,7 +41,7 @@ function ensureInstalled(): void {
       },
     });
   } catch (err) {
-    logger.warn('劫持 WIZ_global_data 失败:', err);
+    __DEBUG__ && logger.warn('劫持 WIZ_global_data 失败:', err);
   }
 }
 
