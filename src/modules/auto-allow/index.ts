@@ -48,10 +48,13 @@ const AUTO_ALLOW_OPTIONS = {
 const logger = createLogger('AutoAllow', AUTO_ALLOW_OPTIONS.debug);
 
 export function initAutoAllow(config: SuiteConfig): void {
+  if (!config.autoAllowEnabled) return;
   const hookedCtors = new WeakSet<Function>();
+  const hookedSelectors = new Set<string>();
   const seenInstances = new WeakSet<object>();
   const inFlightKeys = new Set<string>();
   const processedKeys = new Set<string>();
+  let unsubscribeExport: (() => void) | null = null;
 
   function findConfirmMethodKey(Ctor: Function): string | null {
     const proto = Ctor.prototype as Record<string, unknown> | undefined;
@@ -217,6 +220,7 @@ export function initAutoAllow(config: SuiteConfig): void {
             detailsText
           );
           processedKeys.add(dedupKey);
+          if (processedKeys.size > 200) { const first = processedKeys.values().next().value; if (first !== undefined) processedKeys.delete(first); }
           return;
         }
       }
@@ -303,6 +307,10 @@ export function initAutoAllow(config: SuiteConfig): void {
     };
 
     hookedCtors.add(Ctor);
+    hookedSelectors.add(meta.selector);
+    if (hookedSelectors.size >= TARGET_SELECTORS.size) {
+      unsubscribeExport?.();
+    }
     const origFactory = meta.Ctor[meta.factoryKey] as (...args: unknown[]) => unknown;
 
     const wrappedFactory = function (this: unknown, ...args: unknown[]) {
@@ -329,9 +337,12 @@ export function initAutoAllow(config: SuiteConfig): void {
     setTimeout(() => scanExistingDomInstances(Ctor, meta), 150);
   }
 
-  onNamespaceExport((val, exportName) => {
+  unsubscribeExport = onNamespaceExport((val, exportName) => {
     if (typeof val === 'function') {
       hookComponentCtor(val, exportName);
     }
   });
+  if (hookedSelectors.size >= TARGET_SELECTORS.size) {
+    unsubscribeExport();
+  }
 }

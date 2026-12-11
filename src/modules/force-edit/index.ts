@@ -27,19 +27,23 @@ function injectStyles(): void {
   }
 }
 
+const enhancedCompanionSet = new WeakSet<Element>();
+
 function enhanceUserQueryElement(uqcEl: Element): void {
+  if (enhancedCompanionSet.has(uqcEl)) return;
   const container = uqcEl.querySelector('.user-query-container');
   if (!container) return;
 
   const nativeEditBtn = uqcEl.querySelector('[data-test-id="prompt-edit-button"]');
 
   if (!nativeEditBtn) {
+    if (uqcEl.querySelector('.g-ia')) return;
     const hasFilePreview = !!uqcEl.querySelector(
       'user-query-file-carousel, user-query-file-preview'
     );
     if (!hasFilePreview) return;
 
-    if (!uqcEl.querySelector('.g-ia')) {
+    {
       const bar = document.createElement('div');
       bar.className = 'g-ia';
 
@@ -77,6 +81,7 @@ function enhanceUserQueryElement(uqcEl: Element): void {
       });
       actionsHost.appendChild(attachEditBtn);
     }
+    if (actionsHost) enhancedCompanionSet.add(uqcEl);
   }
 }
 

@@ -42,10 +42,13 @@ export function findIvyComponentBySelectors(
   if (typeof Ctor !== 'function') return null;
   const ctorRec = Ctor as Function & Record<string, unknown>;
 
+  const keys = Object.keys(ctorRec);
+  if (keys.length === 0) return null;
+
   let cmpDef: IvyComponentDef | null = null;
   let selector: string | null = null;
 
-  for (const key of Object.keys(ctorRec)) {
+  for (const key of keys) {
     const val = ctorRec[key] as IvyComponentDef | undefined;
     if (!val || typeof val !== 'object' || val.type !== Ctor) continue;
 
@@ -67,7 +70,7 @@ export function findIvyComponentBySelectors(
   if (!cmpDef || !selector) return null;
 
   let factoryKey: string | null = null;
-  for (const key of Object.keys(ctorRec)) {
+  for (const key of keys) {
     const fn = ctorRec[key];
     if (typeof fn !== 'function') continue;
     const src = Function.prototype.toString.call(fn);

@@ -101,6 +101,7 @@ export function ensureBardNamespaceHook(): void {
     __DEBUG__ && logger.warn('defineProperty 劫持 default_BardChatUi 失败，降级为定时扫描:', err);
     const seenKeys = new Set<string>();
     const timer = setInterval(() => {
+      if (exportListeners.length === 0) { clearInterval(timer); return; }
       const ns = pageWin.default_BardChatUi;
       if (!ns) return;
       rawNsTarget = ns;
@@ -115,11 +116,19 @@ export function ensureBardNamespaceHook(): void {
   }
 }
 
-export function onNamespaceExport(listener: ExportListener): void {
+export function onNamespaceExport(listener: ExportListener): () => void {
   exportListeners.push(listener);
   ensureBardNamespaceHook();
+  let active = true;
+  const unsubscribe = () => {
+    if (!active) return;
+    active = false;
+    const idx = exportListeners.indexOf(listener);
+    if (idx >= 0) exportListeners.splice(idx, 1);
+  };
   if (rawNsTarget) {
     for (const key of Object.keys(rawNsTarget)) {
+      if (!active) break;
       try {
         listener(rawNsTarget[key], key, rawNsTarget);
       } catch (err) {
@@ -127,6 +136,7 @@ export function onNamespaceExport(listener: ExportListener): void {
       }
     }
   }
+  return unsubscribe;
 }
 
 export function getBardNamespace(): NamespaceObj | undefined {

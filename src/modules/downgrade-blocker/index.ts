@@ -18,6 +18,7 @@ type HookedFn = Function & { __gb_hooked?: boolean };
 type ExtendedXhr = XMLHttpRequest & { __gb_url?: string };
 
 const AUTO_BLOCK_REASONS = new Set([2, 3, 4, 6, 7, 8]);
+const ARROW_CALL_RE = /\.[a-zA-Z0-9_$]+\(\(\)=>/;
 
 export function initDowngradeBlocker(config: SuiteConfig): void {
   const state = {
@@ -193,7 +194,7 @@ export function initDowngradeBlocker(config: SuiteConfig): void {
       match: (s) =>
         s.length < 180 &&
         s.includes('"MODE_CATEGORY_FAST")') &&
-        /\.[a-zA-Z0-9_$]+\(\(\)=>/.test(s),
+        ARROW_CALL_RE.test(s),
       wrap: (orig, sym) =>
         function (this: unknown, ...args: unknown[]) {
           if (config.guardEnabled) {
@@ -209,7 +210,7 @@ export function initDowngradeBlocker(config: SuiteConfig): void {
         s.length < 180 &&
         s.includes('.subscribe(') &&
         s.includes(',6)})') &&
-        /\.[a-zA-Z0-9_$]+\(\(\)=>/.test(s),
+        ARROW_CALL_RE.test(s),
       wrap: (orig, sym) =>
         function (this: unknown, ...args: unknown[]) {
           if (config.guardEnabled) {
@@ -330,8 +331,17 @@ export function initDowngradeBlocker(config: SuiteConfig): void {
     }
   }
 
-  // 订阅统一 Proxy 单导出增量事件：每个导出仅检查一次，O(1) 开销
-  onNamespaceExport(inspectExport);
+  // 订阅统一 Proxy 单导出增量事件：每个导出仅检查一次，全部命中后自动退订
+  let unsubscribeExport: (() => void) | null = null;
+  unsubscribeExport = onNamespaceExport((val, key, ns) => {
+    inspectExport(val, key, ns);
+    if (state.hooked.size >= TOTAL_HOOK_TARGETS) {
+      unsubscribeExport?.();
+    }
+  });
+  if (state.hooked.size >= TOTAL_HOOK_TARGETS) {
+    unsubscribeExport();
+  }
 
   // ========== 协议层解析与兜底拦截 ==========
   function extractBatch(raw: string, rpcId: string): unknown {
@@ -469,13 +479,14 @@ export function initDowngradeBlocker(config: SuiteConfig): void {
     return origSend.call(this, body);
   };
 
-  // Hook fetch
+  // Hook fetch（非目标请求零分配直接透传）
   const origFetch = pageWin.fetch;
   if (typeof origFetch === 'function') {
-    pageWin.fetch = async function (
+    const TARGET_HEADER = 'x-goog-ext-525001261-jspb';
+    pageWin.fetch = function (
       this: unknown,
       input: RequestInfo | URL,
-      init: RequestInit = {}
+      init?: RequestInit
     ): Promise<Response> {
       const url =
         typeof input === 'string'
@@ -483,19 +494,39 @@ export function initDowngradeBlocker(config: SuiteConfig): void {
           : input instanceof URL
             ? input.href
             : input?.url || '';
-      if (init?.headers) {
-        const h = new Headers(init.headers);
-        const k = 'x-goog-ext-525001261-jspb';
-        const headerVal = h.get(k);
-        if (headerVal !== null) {
-          h.set(k, guardHeader(headerVal, url));
-          init = { ...init, headers: h };
+      const hdrs = init?.headers;
+      if (hdrs && config.guardEnabled && config.lockedModelId) {
+        let needsCheck = false;
+        if (hdrs instanceof Headers) {
+          needsCheck = hdrs.has(TARGET_HEADER);
+        } else if (Array.isArray(hdrs)) {
+          needsCheck = hdrs.some(([k]) => k.toLowerCase() === TARGET_HEADER);
+        } else {
+          for (const k in hdrs) {
+            if (k.toLowerCase() === TARGET_HEADER) {
+              needsCheck = true;
+              break;
+            }
+          }
+        }
+        if (needsCheck) {
+          const h = new Headers(hdrs);
+          const headerVal = h.get(TARGET_HEADER);
+          if (headerVal !== null) {
+            h.set(TARGET_HEADER, guardHeader(headerVal, url));
+            init = { ...init, headers: h };
+          }
         }
       }
-      const resp = await origFetch.call(this, input, init);
-      if (url.includes('rpcids=otAQ7b') || url.includes('rpcids=VxUbXb')) {
+
+      const isOtAQ7b = url.includes('rpcids=otAQ7b');
+      const isVxUbXb = !isOtAQ7b && url.includes('rpcids=VxUbXb');
+      const promise = origFetch.call(this, input, init);
+      if (!isOtAQ7b && !isVxUbXb) return promise;
+
+      return promise.then(async (resp) => {
         const text = await resp.clone().text();
-        if (url.includes('rpcids=otAQ7b')) {
+        if (isOtAQ7b) {
           learnOtAQ7b(text);
         } else {
           const patched = sanitizeVxUbXb(text);
@@ -507,8 +538,8 @@ export function initDowngradeBlocker(config: SuiteConfig): void {
             });
           }
         }
-      }
-      return resp;
+        return resp;
+      });
     };
   }
 

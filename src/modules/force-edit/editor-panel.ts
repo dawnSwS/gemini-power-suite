@@ -246,8 +246,9 @@ function resendTurnWithPatch(
 }
 
 export function openUnifiedEditor(uqcEl: Element): void {
-  const existing = uqcEl.querySelector('.g-ep');
+  const existing = uqcEl.querySelector('.g-ep') as (HTMLElement & { __cleanup?: () => void }) | null;
   if (existing) {
+    existing.__cleanup?.();
     existing.remove();
     return;
   }
@@ -314,7 +315,17 @@ export function openUnifiedEditor(uqcEl: Element): void {
   clearFilesBtn.type = 'button';
   clearFilesBtn.className = 'g-b g-bs';
   clearFilesBtn.textContent = '清空附件';
+  const revokeBlobUrl = (item: EditorFileEntry) => {
+    const u = item.data.previewUrl;
+    if (u && u.startsWith('blob:')) URL.revokeObjectURL(u);
+  };
+  const cleanupAllBlobs = () => {
+    for (const item of fileItems) revokeBlobUrl(item);
+  };
+  (panel as HTMLElement & { __cleanup?: () => void }).__cleanup = cleanupAllBlobs;
+
   clearFilesBtn.addEventListener('click', () => {
+    cleanupAllBlobs();
     fileItems.length = 0;
     renderFiles();
     updateSubmitState();
@@ -329,7 +340,7 @@ export function openUnifiedEditor(uqcEl: Element): void {
   cancelBtn.type = 'button';
   cancelBtn.className = 'g-b g-bs';
   cancelBtn.textContent = '取消';
-  cancelBtn.addEventListener('click', () => panel.remove());
+  cancelBtn.addEventListener('click', () => { cleanupAllBlobs(); panel.remove(); });
 
   const submitBtn = document.createElement('button');
   submitBtn.type = 'button';
@@ -401,6 +412,7 @@ export function openUnifiedEditor(uqcEl: Element): void {
       removeBtn.title = '移除此附件';
       removeBtn.textContent = '×';
       removeBtn.addEventListener('click', () => {
+        revokeBlobUrl(item);
         const idx = fileItems.indexOf(item);
         if (idx >= 0) fileItems.splice(idx, 1);
         renderFiles();
