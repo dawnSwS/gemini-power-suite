@@ -1,6 +1,6 @@
 import { saveConfigValue, type SuiteConfig } from '../../core/config';
 import { pageWin } from '../../core/window';
-import { onNamespaceScan, type NamespaceObj } from '../../core/bard-namespace';
+import { onNamespaceExport, type NamespaceObj } from '../../core/bard-namespace';
 
 interface ModelInfo {
   id: string;
@@ -62,119 +62,107 @@ export function initDowngradeBlocker(config: SuiteConfig): void {
     }
   }
 
-  function inspectAndHookModeService(ns: NamespaceObj): void {
-    if (state.props.serviceClass) return;
+  function inspectSingleModeService(cls: Function, key: string, src: string): boolean {
+    if (state.props.serviceClass || !cls.prototype) return false;
+    if (
+      !src.includes('THINKING_LEVEL_UNSPECIFIED') ||
+      !src.includes('MODE_CATEGORY_FAST') ||
+      !src.includes('modeVariantId')
+    ) {
+      return false;
+    }
 
-    for (const key of Object.keys(ns)) {
-      const cls = ns[key];
-      if (typeof cls !== 'function' || !cls.prototype) continue;
-      let src = '';
+    state.props.serviceClass = key;
+
+    const qoaMatch = src.match(
+      /([a-zA-Z0-9_$]+)\([a-zA-Z0-9_$]+,[a-zA-Z0-9_$]+\)\{this\.([a-zA-Z0-9_$]+)\+\+;var [a-zA-Z0-9_$]+=this\.([a-zA-Z0-9_$]+);/
+    );
+    if (qoaMatch) {
+      state.props.qoaMethod = qoaMatch[1];
+      state.props.depthProp = qoaMatch[2];
+      state.props.reasonProp = qoaMatch[3];
+    }
+
+    const uaMatch = src.match(
+      /this\.([a-zA-Z0-9_$]+)\.pipe\([^)]{0,60}\?this\.[a-zA-Z0-9_$]+:this\.([a-zA-Z0-9_$]+)\)/
+    );
+    if (uaMatch) {
+      state.props.uaProp = uaMatch[1];
+      state.props.modeIdProp = uaMatch[2];
+    }
+
+    const proto = cls.prototype as Record<string, unknown>;
+    for (const prop of Object.getOwnPropertyNames(proto)) {
+      if (prop === 'constructor') continue;
+      const desc = Object.getOwnPropertyDescriptor(proto, prop);
+      if (!desc || typeof desc.value !== 'function' || (desc.value as HookedFn).__gb_hooked) {
+        continue;
+      }
+
+      let mSrc = '';
       try {
-        src = Function.prototype.toString.call(cls);
+        mSrc = Function.prototype.toString.call(desc.value);
       } catch {
         continue;
       }
+      if (mSrc.length >= 240 || !mSrc.includes('.next(void 0)')) continue;
 
-      if (
-        !src.includes('THINKING_LEVEL_UNSPECIFIED') ||
-        !src.includes('MODE_CATEGORY_FAST') ||
-        !src.includes('modeVariantId')
-      ) {
-        continue;
-      }
-
-      state.props.serviceClass = key;
-
-      const qoaMatch = src.match(
-        /([a-zA-Z0-9_$]+)\([a-zA-Z0-9_$]+,[a-zA-Z0-9_$]+\)\{this\.([a-zA-Z0-9_$]+)\+\+;var [a-zA-Z0-9_$]+=this\.([a-zA-Z0-9_$]+);/
+      const modeIdMatch = mSrc.match(
+        /this\.[a-zA-Z0-9_$]+\.next\(void 0\)[\s\S]*?this\.([a-zA-Z0-9_$]+)\.next\([a-zA-Z0-9_$]+\)/
       );
-      if (qoaMatch) {
-        state.props.qoaMethod = qoaMatch[1];
-        state.props.depthProp = qoaMatch[2];
-        state.props.reasonProp = qoaMatch[3];
-      }
+      if (!modeIdMatch) continue;
 
-      const uaMatch = src.match(
-        /this\.([a-zA-Z0-9_$]+)\.pipe\([^)]{0,60}\?this\.[a-zA-Z0-9_$]+:this\.([a-zA-Z0-9_$]+)\)/
-      );
-      if (uaMatch) {
-        state.props.uaProp = uaMatch[1];
-        state.props.modeIdProp = uaMatch[2];
-      }
+      state.props.setterMethod = prop;
+      state.props.modeIdProp = modeIdMatch[1];
 
-      const proto = cls.prototype as Record<string, unknown>;
-      for (const prop of Object.getOwnPropertyNames(proto)) {
-        if (prop === 'constructor') continue;
-        const desc = Object.getOwnPropertyDescriptor(proto, prop);
-        if (!desc || typeof desc.value !== 'function' || (desc.value as HookedFn).__gb_hooked) {
-          continue;
-        }
+      const orig = desc.value as (this: Record<string, unknown>, id: string) => unknown;
+      const symLabel = `${key}.prototype.${prop}`;
+      const wrapped: HookedFn = function (this: Record<string, unknown>, newModeId: string) {
+        const modeSubject = this?.[state.props.modeIdProp] as { value?: string } | undefined;
+        const curId = modeSubject?.value;
+        const reason = this?.[state.props.reasonProp] as number | undefined;
+        const inQoa = (this?.[state.props.depthProp] as number | undefined) || 0;
 
-        let mSrc = '';
-        try {
-          mSrc = Function.prototype.toString.call(desc.value);
-        } catch {
-          continue;
-        }
-        if (mSrc.length >= 240 || !mSrc.includes('.next(void 0)')) continue;
-
-        const modeIdMatch = mSrc.match(
-          /this\.[a-zA-Z0-9_$]+\.next\(void 0\)[\s\S]*?this\.([a-zA-Z0-9_$]+)\.next\([a-zA-Z0-9_$]+\)/
-        );
-        if (!modeIdMatch) continue;
-
-        state.props.setterMethod = prop;
-        state.props.modeIdProp = modeIdMatch[1];
-
-        const orig = desc.value as (this: Record<string, unknown>, id: string) => unknown;
-        const symLabel = `${key}.prototype.${prop}`;
-        const wrapped: HookedFn = function (this: Record<string, unknown>, newModeId: string) {
-          const modeSubject = this?.[state.props.modeIdProp] as { value?: string } | undefined;
-          const curId = modeSubject?.value;
-          const reason = this?.[state.props.reasonProp] as number | undefined;
-          const inQoa = (this?.[state.props.depthProp] as number | undefined) || 0;
-
-          if (!curId) {
-            return orig.call(this, newModeId);
-          }
-
-          const isManual = reason === 1 || (reason === undefined && inQoa === 0);
-          if (isManual) {
-            recordManualSelection(curId, newModeId);
-            return orig.call(this, newModeId);
-          }
-
-          if (newModeId !== curId && isBlockedReason(reason, inQoa)) {
-            log(
-              'BLOCKED_WL_AUTO_SWITCH',
-              {
-                sym: symLabel,
-                reason,
-                inQoa,
-                kept: curId,
-                blockedTarget: newModeId,
-                blockedTitle: state.models.get(newModeId)?.title,
-              },
-              true
-            );
-            return;
-          }
-
+        if (!curId) {
           return orig.call(this, newModeId);
-        };
-        wrapped.__gb_hooked = true;
-        proto[prop] = wrapped;
-        state.hooked.set('wL_CoreModeSetter', symLabel);
-        log('HOOKED_SYMBOL', {
-          role: 'wL_CoreModeSetter',
-          symbol: symLabel,
-          props: { ...state.props },
-        });
-        break;
-      }
+        }
 
+        const isManual = reason === 1 || (reason === undefined && inQoa === 0);
+        if (isManual) {
+          recordManualSelection(curId, newModeId);
+          return orig.call(this, newModeId);
+        }
+
+        if (newModeId !== curId && isBlockedReason(reason, inQoa)) {
+          log(
+            'BLOCKED_WL_AUTO_SWITCH',
+            {
+              sym: symLabel,
+              reason,
+              inQoa,
+              kept: curId,
+              blockedTarget: newModeId,
+              blockedTitle: state.models.get(newModeId)?.title,
+            },
+            true
+          );
+          return;
+        }
+
+        return orig.call(this, newModeId);
+      };
+      wrapped.__gb_hooked = true;
+      proto[prop] = wrapped;
+      state.hooked.set('wL_CoreModeSetter', symLabel);
+      log('HOOKED_SYMBOL', {
+        role: 'wL_CoreModeSetter',
+        symbol: symLabel,
+        props: { ...state.props },
+      });
       break;
     }
+
+    return true;
   }
 
   interface FingerprintRule {
@@ -284,35 +272,66 @@ export function initDowngradeBlocker(config: SuiteConfig): void {
 
   const TOTAL_HOOK_TARGETS = FINGERPRINTS.length + 1;
 
-  function scanNamespace(ns: NamespaceObj): void {
-    if (state.hooked.size >= TOTAL_HOOK_TARGETS) return;
-    inspectAndHookModeService(ns);
+  const inspectedFns = new WeakSet<Function>();
 
-    for (const key of Object.keys(ns)) {
-      const fn = ns[key] as HookedFn | undefined;
-      if (typeof fn !== 'function' || fn.__gb_hooked) continue;
-      let src = '';
-      try {
-        src = Function.prototype.toString.call(fn);
-      } catch {
-        continue;
-      }
-      for (const fp of FINGERPRINTS) {
-        if (state.hooked.has(fp.role)) continue;
-        if (fp.match(src)) {
-          const wrapped = fp.wrap(fn, key);
-          wrapped.__gb_hooked = true;
-          ns[key] = wrapped;
-          state.hooked.set(fp.role, key);
-          log('HOOKED_SYMBOL', { role: fp.role, symbol: key });
-          break;
+  function inspectExport(val: unknown, key: string, ns: NamespaceObj): void {
+    if (state.hooked.size >= TOTAL_HOOK_TARGETS) return;
+    if (typeof val !== 'function') return;
+    const fn = val as HookedFn;
+    if (fn.__gb_hooked || inspectedFns.has(fn)) return;
+    inspectedFns.add(fn);
+
+    let src = '';
+    try {
+      src = Function.prototype.toString.call(fn);
+    } catch {
+      return;
+    }
+
+    if (!state.props.serviceClass && src.length > 200) {
+      const prevUaProp = state.props.uaProp;
+      if (inspectSingleModeService(fn, key, src)) {
+        // 仅当 uaProp 发生变化且尚未捕获 QVn 时，补充扫描一次已有导出
+        if (state.props.uaProp !== prevUaProp && !state.hooked.has('QVn_ForceUaFast')) {
+          const qvnRule = FINGERPRINTS.find((f) => f.role === 'QVn_ForceUaFast');
+          if (qvnRule) {
+            for (const k of Object.keys(ns)) {
+              const cand = ns[k] as HookedFn | undefined;
+              if (typeof cand !== 'function' || cand.__gb_hooked) continue;
+              try {
+                if (qvnRule.match(Function.prototype.toString.call(cand))) {
+                  const wrapped = qvnRule.wrap(cand, k);
+                  wrapped.__gb_hooked = true;
+                  ns[k] = wrapped;
+                  state.hooked.set(qvnRule.role, k);
+                  log('HOOKED_SYMBOL', { role: qvnRule.role, symbol: k });
+                  break;
+                }
+              } catch {
+                // ignore
+              }
+            }
+          }
         }
+        return;
+      }
+    }
+
+    for (const fp of FINGERPRINTS) {
+      if (state.hooked.has(fp.role)) continue;
+      if (fp.match(src)) {
+        const wrapped = fp.wrap(fn, key);
+        wrapped.__gb_hooked = true;
+        ns[key] = wrapped;
+        state.hooked.set(fp.role, key);
+        log('HOOKED_SYMBOL', { role: fp.role, symbol: key });
+        break;
       }
     }
   }
 
-  // 订阅统一 Proxy 总线（替代高频轮询）
-  onNamespaceScan(scanNamespace);
+  // 订阅统一 Proxy 单导出增量事件：每个导出仅检查一次，O(1) 开销
+  onNamespaceExport(inspectExport);
 
   // ========== 协议层解析与兜底拦截 ==========
   function extractBatch(raw: string, rpcId: string): unknown {
@@ -424,24 +443,28 @@ export function initDowngradeBlocker(config: SuiteConfig): void {
       }
     }
 
-    this.addEventListener('readystatechange', () => {
-      if (this.readyState !== 4) return;
-      try {
-        const text = this.responseText;
-        if (!text) return;
-        if (url.includes('rpcids=otAQ7b')) {
-          learnOtAQ7b(text);
-        } else if (url.includes('rpcids=VxUbXb')) {
-          const patched = sanitizeVxUbXb(text);
-          if (patched !== text) {
-            Object.defineProperty(this, 'responseText', { get: () => patched });
-            Object.defineProperty(this, 'response', { get: () => patched });
+    const isOtAQ7b = url.includes('rpcids=otAQ7b');
+    const isVxUbXb = !isOtAQ7b && url.includes('rpcids=VxUbXb');
+    if (isOtAQ7b || isVxUbXb) {
+      this.addEventListener('readystatechange', () => {
+        if (this.readyState !== 4) return;
+        try {
+          const text = this.responseText;
+          if (!text) return;
+          if (isOtAQ7b) {
+            learnOtAQ7b(text);
+          } else {
+            const patched = sanitizeVxUbXb(text);
+            if (patched !== text) {
+              Object.defineProperty(this, 'responseText', { get: () => patched });
+              Object.defineProperty(this, 'response', { get: () => patched });
+            }
           }
+        } catch {
+          // ignore binary/non-text XHR responses
         }
-      } catch {
-        // ignore binary/non-text XHR responses
-      }
-    });
+      });
+    }
 
     return origSend.call(this, body);
   };

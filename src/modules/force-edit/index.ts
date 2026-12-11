@@ -84,30 +84,41 @@ export function initForceEdit(enabled: boolean): void {
   if (!enabled) return;
 
   const start = () => {
-    let scanScheduled = false;
+    let scanTimer: ReturnType<typeof setTimeout> | null = null;
 
-    const scheduleScan = () => {
-      if (scanScheduled) return;
-      scanScheduled = true;
-      requestAnimationFrame(() => {
-        scanScheduled = false;
-        try {
-          injectStyles();
-          document.querySelectorAll('user-query-content').forEach((el) => {
-            try {
-              enhanceUserQueryElement(el);
-            } catch (err) {
-              logger.error('渲染按钮失败:', err);
-            }
-          });
-        } catch (err) {
-          logger.error('扫描异常:', err);
-        }
-      });
+    const runScan = () => {
+      scanTimer = null;
+      try {
+        injectStyles();
+        document.querySelectorAll('user-query-content').forEach((el) => {
+          try {
+            enhanceUserQueryElement(el);
+          } catch (err) {
+            logger.error('渲染按钮失败:', err);
+          }
+        });
+      } catch (err) {
+        logger.error('扫描异常:', err);
+      }
     };
 
-    const observer = new MutationObserver(scheduleScan);
-    observer.observe(document.documentElement, {
+    const scheduleScan = () => {
+      if (scanTimer !== null) return;
+      scanTimer = setTimeout(runScan, 250);
+    };
+
+    const observer = new MutationObserver((records) => {
+      if (scanTimer !== null) return;
+      for (const rec of records) {
+        for (const node of rec.addedNodes) {
+          if (node.nodeType === 1) {
+            scheduleScan();
+            return;
+          }
+        }
+      }
+    });
+    observer.observe(document.body || document.documentElement, {
       childList: true,
       subtree: true,
     });
