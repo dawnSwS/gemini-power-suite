@@ -1,0 +1,82 @@
+import pkg from '../package.json';
+import { isTopFrame, pageWin } from './core/window';
+import { loadConfig, registerMenu, saveConfigValue } from './core/config';
+import { initUploadShortcut } from './modules/upload-shortcut';
+import { initAutoAllow } from './modules/auto-allow';
+import { initDowngradeBlocker } from './modules/downgrade-blocker';
+import { initForceEdit } from './modules/force-edit';
+
+function bootstrap(): void {
+  if (!isTopFrame()) return;
+
+  const config = loadConfig();
+
+  // 1. document-start 阶段立即执行核心 Hook
+  initUploadShortcut(config.uploadShortcutEnabled);
+  initAutoAllow(config);
+  initDowngradeBlocker(config);
+
+  // 2. DOM 就绪后挂载历史消息编辑与附件增强 UI
+  initForceEdit(config.forceEditEnabled);
+
+  // 3. 注册统一油猴菜单开关
+  registerMenu(
+    `自动允许确认卡片：${config.autoAllowEnabled ? '✅ 已开启' : '⏸️ 已关闭'}（点击切换）`,
+    () => {
+      config.autoAllowEnabled = !config.autoAllowEnabled;
+      saveConfigValue('autoAllowEnabled', config.autoAllowEnabled);
+      location.reload();
+    }
+  );
+
+  registerMenu(
+    `防模型自动降级：${config.guardEnabled ? '✅ 已开启' : '⏸️ 已关闭'}（点击切换）`,
+    () => {
+      pageWin.__GEMINI_BLOCKER__?.toggle();
+      location.reload();
+    }
+  );
+
+  registerMenu(
+    `切换历史会话保持锁定：${config.blockReason5 ? '✅ 已开启' : '⏸️ 已关闭'}`,
+    () => {
+      pageWin.__GEMINI_BLOCKER__?.setBlockReason5(!config.blockReason5);
+      location.reload();
+    }
+  );
+
+  registerMenu(
+    `上传文件快捷键 (Ctrl/⌘+U)：${config.uploadShortcutEnabled ? '✅ 已开启' : '⏸️ 已关闭'}`,
+    () => {
+      config.uploadShortcutEnabled = !config.uploadShortcutEnabled;
+      saveConfigValue('uploadShortcutEnabled', config.uploadShortcutEnabled);
+      location.reload();
+    }
+  );
+
+  registerMenu(
+    `历史消息与附件编辑：${config.forceEditEnabled ? '✅ 已开启' : '⏸️ 已关闭'}`,
+    () => {
+      config.forceEditEnabled = !config.forceEditEnabled;
+      saveConfigValue('forceEditEnabled', config.forceEditEnabled);
+      location.reload();
+    }
+  );
+
+  registerMenu('打印防降级状态与日志', () => {
+    pageWin.__GEMINI_BLOCKER__?.exportLogs();
+  });
+
+  pageWin.__GEMINI_POWER_SUITE__ = {
+    version: pkg.version,
+    modules: {
+      autoAllow: config.autoAllowEnabled,
+      downgradeBlocker: config.guardEnabled,
+      uploadShortcut: config.uploadShortcutEnabled,
+      forceEdit: config.forceEditEnabled,
+    },
+    blocker: pageWin.__GEMINI_BLOCKER__,
+  };
+}
+
+bootstrap();

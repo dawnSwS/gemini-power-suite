@@ -1,0 +1,18 @@
+{
+  "name": "gemini-power-suite",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Gemini 增强套件（编译型油猴工程）：自动允许、防模型自动降级、上传快捷键、历史消息与附件编辑",
+  "scripts": {
+    "dev": "vite",
+    "typecheck": "tsc --noEmit",
+    "build": "tsc --noEmit && vite build",
+    "build:readable": "tsc --noEmit && vite build --mode readable"
+  },
+  "devDependencies": {
+    "typescript": "^5.6.3",
+    "vite": "^6.3.5",
+    "vite-plugin-monkey": "^7.1.9"
+  }
+}

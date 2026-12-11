@@ -1,0 +1,525 @@
+import { saveConfigValue, type SuiteConfig } from '../../core/config';
+import { pageWin } from '../../core/window';
+import { onNamespaceScan, type NamespaceObj } from '../../core/bard-namespace';
+
+interface ModelInfo {
+  id: string;
+  title: string;
+  category: string | null;
+}
+
+interface BlockerLogEntry {
+  ts: string;
+  type: string;
+  detail: unknown;
+}
+
+type HookedFn = Function & { __gb_hooked?: boolean };
+type ExtendedXhr = XMLHttpRequest & { __gb_url?: string };
+
+const AUTO_BLOCK_REASONS = new Set([2, 3, 4, 6, 7, 8]);
+
+export function initDowngradeBlocker(config: SuiteConfig): void {
+  const state = {
+    models: new Map<string, ModelInfo>(),
+    hooked: new Map<string, string>(),
+    props: {
+      serviceClass: null as string | null,
+      modeIdProp: 'u7',
+      reasonProp: 'Ba',
+      depthProp: 'Ia',
+      qoaMethod: 'Qoa',
+      setterMethod: 'LJ',
+      uaProp: 'Ua',
+    },
+    logs: [] as BlockerLogEntry[],
+  };
+
+  function log(type: string, detail: unknown, trace = false): void {
+    state.logs.push({ ts: new Date().toISOString(), type, detail });
+    if (state.logs.length > 300) state.logs.shift();
+    console.log(`[GeminiBlocker][${type}]`, detail);
+    if (trace) console.trace(`[GeminiBlocker][TRACE][${type}]`);
+  }
+
+  function isBlockedReason(reason: number | undefined, inQoa: number): boolean {
+    if (!config.guardEnabled) return false;
+    if (reason === 1) return false;
+    if (reason !== undefined && AUTO_BLOCK_REASONS.has(reason)) return true;
+    if (reason === 5 && config.blockReason5) return true;
+    if (reason === undefined && inQoa > 0) return true;
+    return false;
+  }
+
+  function recordManualSelection(curId: string, newModeId: string): void {
+    if (newModeId && newModeId !== curId) {
+      const info = state.models.get(newModeId);
+      config.lockedModelId = newModeId;
+      config.lockedCategory = info?.category || null;
+      saveConfigValue('lockedModelId', config.lockedModelId);
+      saveConfigValue('lockedCategory', config.lockedCategory);
+      log('MANUAL_MODEL_SELECT', { from: curId, to: newModeId, title: info?.title });
+    }
+  }
+
+  function inspectAndHookModeService(ns: NamespaceObj): void {
+    if (state.props.serviceClass) return;
+
+    for (const key of Object.keys(ns)) {
+      const cls = ns[key];
+      if (typeof cls !== 'function' || !cls.prototype) continue;
+      let src = '';
+      try {
+        src = Function.prototype.toString.call(cls);
+      } catch {
+        continue;
+      }
+
+      if (
+        !src.includes('THINKING_LEVEL_UNSPECIFIED') ||
+        !src.includes('MODE_CATEGORY_FAST') ||
+        !src.includes('modeVariantId')
+      ) {
+        continue;
+      }
+
+      state.props.serviceClass = key;
+
+      const qoaMatch = src.match(
+        /([a-zA-Z0-9_$]+)\([a-zA-Z0-9_$]+,[a-zA-Z0-9_$]+\)\{this\.([a-zA-Z0-9_$]+)\+\+;var [a-zA-Z0-9_$]+=this\.([a-zA-Z0-9_$]+);/
+      );
+      if (qoaMatch) {
+        state.props.qoaMethod = qoaMatch[1];
+        state.props.depthProp = qoaMatch[2];
+        state.props.reasonProp = qoaMatch[3];
+      }
+
+      const uaMatch = src.match(
+        /this\.([a-zA-Z0-9_$]+)\.pipe\([^)]{0,60}\?this\.[a-zA-Z0-9_$]+:this\.([a-zA-Z0-9_$]+)\)/
+      );
+      if (uaMatch) {
+        state.props.uaProp = uaMatch[1];
+        state.props.modeIdProp = uaMatch[2];
+      }
+
+      const proto = cls.prototype as Record<string, unknown>;
+      for (const prop of Object.getOwnPropertyNames(proto)) {
+        if (prop === 'constructor') continue;
+        const desc = Object.getOwnPropertyDescriptor(proto, prop);
+        if (!desc || typeof desc.value !== 'function' || (desc.value as HookedFn).__gb_hooked) {
+          continue;
+        }
+
+        let mSrc = '';
+        try {
+          mSrc = Function.prototype.toString.call(desc.value);
+        } catch {
+          continue;
+        }
+        if (mSrc.length >= 240 || !mSrc.includes('.next(void 0)')) continue;
+
+        const modeIdMatch = mSrc.match(
+          /this\.[a-zA-Z0-9_$]+\.next\(void 0\)[\s\S]*?this\.([a-zA-Z0-9_$]+)\.next\([a-zA-Z0-9_$]+\)/
+        );
+        if (!modeIdMatch) continue;
+
+        state.props.setterMethod = prop;
+        state.props.modeIdProp = modeIdMatch[1];
+
+        const orig = desc.value as (this: Record<string, unknown>, id: string) => unknown;
+        const symLabel = `${key}.prototype.${prop}`;
+        const wrapped: HookedFn = function (this: Record<string, unknown>, newModeId: string) {
+          const modeSubject = this?.[state.props.modeIdProp] as { value?: string } | undefined;
+          const curId = modeSubject?.value;
+          const reason = this?.[state.props.reasonProp] as number | undefined;
+          const inQoa = (this?.[state.props.depthProp] as number | undefined) || 0;
+
+          if (!curId) {
+            return orig.call(this, newModeId);
+          }
+
+          const isManual = reason === 1 || (reason === undefined && inQoa === 0);
+          if (isManual) {
+            recordManualSelection(curId, newModeId);
+            return orig.call(this, newModeId);
+          }
+
+          if (newModeId !== curId && isBlockedReason(reason, inQoa)) {
+            log(
+              'BLOCKED_WL_AUTO_SWITCH',
+              {
+                sym: symLabel,
+                reason,
+                inQoa,
+                kept: curId,
+                blockedTarget: newModeId,
+                blockedTitle: state.models.get(newModeId)?.title,
+              },
+              true
+            );
+            return;
+          }
+
+          return orig.call(this, newModeId);
+        };
+        wrapped.__gb_hooked = true;
+        proto[prop] = wrapped;
+        state.hooked.set('wL_CoreModeSetter', symLabel);
+        log('HOOKED_SYMBOL', {
+          role: 'wL_CoreModeSetter',
+          symbol: symLabel,
+          props: { ...state.props },
+        });
+        break;
+      }
+
+      break;
+    }
+  }
+
+  interface FingerprintRule {
+    role: string;
+    match: (src: string) => boolean;
+    wrap: (orig: Function, sym: string) => HookedFn;
+  }
+
+  const FINGERPRINTS: FingerprintRule[] = [
+    {
+      role: 'Lpe_QuotaFallback',
+      match: (s) => s.includes('is quota-disabled. Falling back to'),
+      wrap: (orig, sym) =>
+        function (this: unknown, ...args: unknown[]) {
+          if (config.guardEnabled) {
+            log(
+              'BLOCKED_LPE_QUOTA_FALLBACK',
+              { sym, source: args[5], targetCat: args[2] },
+              true
+            );
+            return false;
+          }
+          return orig.apply(this, args);
+        },
+    },
+    {
+      role: 'IQe_ForceFast',
+      match: (s) =>
+        s.length < 180 &&
+        s.includes('"MODE_CATEGORY_FAST")') &&
+        /\.[a-zA-Z0-9_$]+\(\(\)=>/.test(s),
+      wrap: (orig, sym) =>
+        function (this: unknown, ...args: unknown[]) {
+          if (config.guardEnabled) {
+            log('BLOCKED_IQE_FORCE_FAST', { sym }, true);
+            return;
+          }
+          return orig.apply(this, args);
+        },
+    },
+    {
+      role: 'Vpe_ResetDefault',
+      match: (s) =>
+        s.length < 180 &&
+        s.includes('.subscribe(') &&
+        s.includes(',6)})') &&
+        /\.[a-zA-Z0-9_$]+\(\(\)=>/.test(s),
+      wrap: (orig, sym) =>
+        function (this: unknown, ...args: unknown[]) {
+          if (config.guardEnabled) {
+            log('BLOCKED_VPE_RESET_DEFAULT', { sym }, true);
+            return;
+          }
+          return orig.apply(this, args);
+        },
+    },
+    {
+      role: 'QVn_ForceUaFast',
+      match: (s) =>
+        s.length < 120 &&
+        s.includes(`.${state.props.uaProp}.next(`) &&
+        s.includes(',6,'),
+      wrap: (orig, sym) =>
+        function (this: unknown, svc: unknown, flag: unknown) {
+          if (config.guardEnabled && flag === true) {
+            log('BLOCKED_QVN_UA_FORCE_FAST', { sym }, true);
+            return orig.call(this, svc, false);
+          }
+          return orig.call(this, svc, flag);
+        },
+    },
+    {
+      role: 'Tpe_SetByCategory',
+      match: (s) =>
+        s.length < 220 &&
+        s.includes('.modeCategory)') &&
+        s.includes('.modeVariantId)') &&
+        s.includes('.next('),
+      wrap: (orig, sym) =>
+        function (
+          this: unknown,
+          svc: Record<string, unknown> | undefined,
+          modeObj: { id?: string; modeCategory?: string } | undefined,
+          reason: number | undefined
+        ) {
+          const curId = (svc?.[state.props.modeIdProp] as { value?: string } | undefined)
+            ?.value;
+          const inQoa = (svc?.[state.props.depthProp] as number | undefined) || 0;
+          if (curId && isBlockedReason(reason, inQoa)) {
+            log(
+              'BLOCKED_TPE_CATEGORY_SWITCH',
+              {
+                sym,
+                reason,
+                from: curId,
+                to: modeObj?.id,
+                toCat: modeObj?.modeCategory,
+              },
+              true
+            );
+            return;
+          }
+          return orig.call(this, svc, modeObj, reason);
+        },
+    },
+  ];
+
+  const TOTAL_HOOK_TARGETS = FINGERPRINTS.length + 1;
+
+  function scanNamespace(ns: NamespaceObj): void {
+    if (state.hooked.size >= TOTAL_HOOK_TARGETS) return;
+    inspectAndHookModeService(ns);
+
+    for (const key of Object.keys(ns)) {
+      const fn = ns[key] as HookedFn | undefined;
+      if (typeof fn !== 'function' || fn.__gb_hooked) continue;
+      let src = '';
+      try {
+        src = Function.prototype.toString.call(fn);
+      } catch {
+        continue;
+      }
+      for (const fp of FINGERPRINTS) {
+        if (state.hooked.has(fp.role)) continue;
+        if (fp.match(src)) {
+          const wrapped = fp.wrap(fn, key);
+          wrapped.__gb_hooked = true;
+          ns[key] = wrapped;
+          state.hooked.set(fp.role, key);
+          log('HOOKED_SYMBOL', { role: fp.role, symbol: key });
+          break;
+        }
+      }
+    }
+  }
+
+  // 订阅统一 Proxy 总线（替代高频轮询）
+  onNamespaceScan(scanNamespace);
+
+  // ========== 协议层解析与兜底拦截 ==========
+  function extractBatch(raw: string, rpcId: string): unknown {
+    try {
+      const idx = raw.indexOf(`"wrb.fr","${rpcId}"`);
+      if (idx === -1) return null;
+      const s = raw.lastIndexOf('\n', idx);
+      const e = raw.indexOf('\n', idx);
+      const arr = JSON.parse(raw.slice(s + 1, e === -1 ? undefined : e)) as unknown[];
+      const item = arr.find(
+        (x): x is unknown[] => Array.isArray(x) && x[0] === 'wrb.fr' && x[1] === rpcId
+      );
+      return item && typeof item[2] === 'string' ? JSON.parse(item[2]) : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function learnOtAQ7b(raw: string): void {
+    const data = extractBatch(raw, 'otAQ7b');
+    if (!Array.isArray(data) || !Array.isArray(data[15])) return;
+    for (const m of data[15] as unknown[]) {
+      if (Array.isArray(m) && typeof m[0] === 'string') {
+        state.models.set(m[0], {
+          id: m[0],
+          title: String(m[2] || m[1] || m[0]),
+          category: typeof m[17] === 'string' ? m[17] : null,
+        });
+      }
+    }
+    log('MODELS_LEARNED', Array.from(state.models.values()));
+  }
+
+  function sanitizeVxUbXb(raw: string): string {
+    const data = extractBatch(raw, 'VxUbXb');
+    const hasSignal =
+      Array.isArray(data) &&
+      ((Array.isArray(data[0]) && data[0].length > 0) ||
+        (Array.isArray(data[5]) && data[5].length > 0) ||
+        (Array.isArray(data[9]) && data[9].length > 0));
+    if (!hasSignal) return raw;
+    log('VXUBXB_SIGNAL_INTERCEPTED', { raw: data, blocked: config.guardEnabled });
+    if (!config.guardEnabled) return raw;
+    return raw.replace(
+      /\["wrb\.fr","VxUbXb",".*?",null,null,null,"generic"\]/,
+      '["wrb.fr","VxUbXb","[null,null,null,0,null,null,0,false,false]",null,null,null,"generic"]'
+    );
+  }
+
+  function guardHeader(val: string, url: string): string {
+    if (!config.guardEnabled || !config.lockedModelId) return val;
+    try {
+      const arr = JSON.parse(val) as unknown[];
+      if (Array.isArray(arr) && arr[4] && arr[4] !== config.lockedModelId) {
+        log('HEADER_REWRITTEN', { url, from: arr[4], to: config.lockedModelId }, true);
+        arr[4] = config.lockedModelId;
+        if (config.lockedCategory) arr[14] = config.lockedCategory;
+        return JSON.stringify(arr);
+      }
+    } catch {
+      // ignore invalid JSON header
+    }
+    return val;
+  }
+
+  // Hook XHR
+  const origOpen = pageWin.XMLHttpRequest.prototype.open;
+  const origSetHeader = pageWin.XMLHttpRequest.prototype.setRequestHeader;
+  const origSend = pageWin.XMLHttpRequest.prototype.send;
+
+  pageWin.XMLHttpRequest.prototype.open = function (
+    this: ExtendedXhr,
+    method: string,
+    url: string | URL,
+    ...rest: unknown[]
+  ) {
+    this.__gb_url = String(url || '');
+    return (origOpen as Function).call(this, method, url, ...rest);
+  };
+
+  pageWin.XMLHttpRequest.prototype.setRequestHeader = function (
+    this: ExtendedXhr,
+    k: string,
+    v: string
+  ) {
+    if (String(k).toLowerCase() === 'x-goog-ext-525001261-jspb') {
+      v = guardHeader(v, this.__gb_url || '');
+    }
+    return origSetHeader.call(this, k, v);
+  };
+
+  pageWin.XMLHttpRequest.prototype.send = function (
+    this: ExtendedXhr,
+    body?: Document | XMLHttpRequestBodyInit | null
+  ) {
+    const url = this.__gb_url || '';
+    if (
+      config.guardEnabled &&
+      config.lockedModelId &&
+      url.includes('rpcids=L5adhe') &&
+      typeof body === 'string'
+    ) {
+      const dec = decodeURIComponent(body);
+      for (const id of state.models.keys()) {
+        if (id !== config.lockedModelId && dec.includes(id)) {
+          log('L5ADHE_PREF_REWRITTEN', { from: id, to: config.lockedModelId }, true);
+          body = body.replaceAll(id, config.lockedModelId);
+        }
+      }
+    }
+
+    this.addEventListener('readystatechange', () => {
+      if (this.readyState !== 4) return;
+      try {
+        const text = this.responseText;
+        if (!text) return;
+        if (url.includes('rpcids=otAQ7b')) {
+          learnOtAQ7b(text);
+        } else if (url.includes('rpcids=VxUbXb')) {
+          const patched = sanitizeVxUbXb(text);
+          if (patched !== text) {
+            Object.defineProperty(this, 'responseText', { get: () => patched });
+            Object.defineProperty(this, 'response', { get: () => patched });
+          }
+        }
+      } catch {
+        // ignore binary/non-text XHR responses
+      }
+    });
+
+    return origSend.call(this, body);
+  };
+
+  // Hook fetch
+  const origFetch = pageWin.fetch;
+  if (typeof origFetch === 'function') {
+    pageWin.fetch = async function (
+      this: unknown,
+      input: RequestInfo | URL,
+      init: RequestInit = {}
+    ): Promise<Response> {
+      const url =
+        typeof input === 'string'
+          ? input
+          : input instanceof URL
+            ? input.href
+            : input?.url || '';
+      if (init?.headers) {
+        const h = new Headers(init.headers);
+        const k = 'x-goog-ext-525001261-jspb';
+        const headerVal = h.get(k);
+        if (headerVal !== null) {
+          h.set(k, guardHeader(headerVal, url));
+          init = { ...init, headers: h };
+        }
+      }
+      const resp = await origFetch.call(this, input, init);
+      if (url.includes('rpcids=otAQ7b') || url.includes('rpcids=VxUbXb')) {
+        const text = await resp.clone().text();
+        if (url.includes('rpcids=otAQ7b')) {
+          learnOtAQ7b(text);
+        } else {
+          const patched = sanitizeVxUbXb(text);
+          if (patched !== text) {
+            return new Response(patched, {
+              status: resp.status,
+              statusText: resp.statusText,
+              headers: resp.headers,
+            });
+          }
+        }
+      }
+      return resp;
+    };
+  }
+
+  // 暴露调试控制句柄
+  pageWin.__GEMINI_BLOCKER__ = {
+    status: () => ({
+      enabled: config.guardEnabled,
+      blockReason5: config.blockReason5,
+      lockedModelId: config.lockedModelId,
+      lockedTitle: config.lockedModelId
+        ? state.models.get(config.lockedModelId)?.title || null
+        : null,
+      detectedProps: { ...state.props },
+      hookedSymbols: Object.fromEntries(state.hooked),
+      logCount: state.logs.length,
+    }),
+    toggle: () => {
+      config.guardEnabled = !config.guardEnabled;
+      saveConfigValue('guardEnabled', config.guardEnabled);
+      log('TOGGLED', { enabled: config.guardEnabled });
+    },
+    setBlockReason5: (v: boolean) => {
+      config.blockReason5 = !!v;
+      saveConfigValue('blockReason5', config.blockReason5);
+      log('SET_BLOCK_REASON_5', { blockReason5: config.blockReason5 });
+    },
+    exportLogs: () => {
+      const out = JSON.stringify(
+        { status: pageWin.__GEMINI_BLOCKER__?.status(), logs: state.logs },
+        null,
+        2
+      );
+      console.log(out);
+      return out;
+    },
+  };
+}
