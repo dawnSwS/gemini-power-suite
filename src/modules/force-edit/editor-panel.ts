@@ -210,12 +210,12 @@ function resendTurnWithPatch(
     let patched = false;
 
     const restore = () => {
-      if (store.dispatch !== origDispatch) {
+      if (store.dispatch === intercept) {
         store.dispatch = origDispatch;
       }
     };
 
-    store.dispatch = function (action: Record<string, unknown>) {
+    const intercept = function (this: ConversationStore, action: Record<string, unknown>) {
       if (
         !patched &&
         action &&
@@ -239,6 +239,7 @@ function resendTurnWithPatch(
       return origDispatch.call(this, action);
     };
 
+    store.dispatch = intercept;
     setTimeout(restore, 3000);
   }
 
@@ -246,9 +247,8 @@ function resendTurnWithPatch(
 }
 
 export function openUnifiedEditor(uqcEl: Element): void {
-  const existing = uqcEl.querySelector('.g-ep') as (HTMLElement & { __cleanup?: () => void }) | null;
+  const existing = uqcEl.querySelector('.g-ep');
   if (existing) {
-    existing.__cleanup?.();
     existing.remove();
     return;
   }
@@ -315,17 +315,7 @@ export function openUnifiedEditor(uqcEl: Element): void {
   clearFilesBtn.type = 'button';
   clearFilesBtn.className = 'g-b g-bs';
   clearFilesBtn.textContent = '清空附件';
-  const revokeBlobUrl = (item: EditorFileEntry) => {
-    const u = item.data.previewUrl;
-    if (u && u.startsWith('blob:')) URL.revokeObjectURL(u);
-  };
-  const cleanupAllBlobs = () => {
-    for (const item of fileItems) revokeBlobUrl(item);
-  };
-  (panel as HTMLElement & { __cleanup?: () => void }).__cleanup = cleanupAllBlobs;
-
   clearFilesBtn.addEventListener('click', () => {
-    cleanupAllBlobs();
     fileItems.length = 0;
     renderFiles();
     updateSubmitState();
@@ -340,7 +330,7 @@ export function openUnifiedEditor(uqcEl: Element): void {
   cancelBtn.type = 'button';
   cancelBtn.className = 'g-b g-bs';
   cancelBtn.textContent = '取消';
-  cancelBtn.addEventListener('click', () => { cleanupAllBlobs(); panel.remove(); });
+  cancelBtn.addEventListener('click', () => panel.remove());
 
   const submitBtn = document.createElement('button');
   submitBtn.type = 'button';
@@ -412,7 +402,6 @@ export function openUnifiedEditor(uqcEl: Element): void {
       removeBtn.title = '移除此附件';
       removeBtn.textContent = '×';
       removeBtn.addEventListener('click', () => {
-        revokeBlobUrl(item);
         const idx = fileItems.indexOf(item);
         if (idx >= 0) fileItems.splice(idx, 1);
         renderFiles();
@@ -436,7 +425,6 @@ export function openUnifiedEditor(uqcEl: Element): void {
           filename: file.name,
           mimeType: file.type,
           fileType: detectFileType(file.type, file.name),
-          previewUrl: file.type.startsWith('image/') ? URL.createObjectURL(file) : undefined,
         },
         error: '',
       };
@@ -499,6 +487,12 @@ export function openUnifiedEditor(uqcEl: Element): void {
     const readyFiles = fileItems.filter((i) => i.status === 'ready').map((i) => i.data);
     const newText = textarea.value;
     try {
+      const filesChanged =
+        readyFiles.length !== rawFiles.length ||
+        readyFiles.some((file, index) => file !== rawFiles[index]);
+      if (filesChanged && !ctx.convService) {
+        throw new Error('无法保存附件修改：未找到会话服务。请保留编辑器并重试。');
+      }
       resendTurnWithPatch(ctx, newText, readyFiles);
       panel.remove();
     } catch (err) {

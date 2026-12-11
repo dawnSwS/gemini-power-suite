@@ -103,7 +103,6 @@ export async function uploadFileToGemini(file: File): Promise<UploadedGeminiFile
 
   const mimeType = file.type || 'application/octet-stream';
   const fileType = detectFileType(mimeType, file.name);
-  const localPreviewUrl = fileType === 1 ? URL.createObjectURL(file) : undefined;
 
   return {
     filename: file.name,
@@ -111,8 +110,5 @@ export async function uploadFileToGemini(file: File): Promise<UploadedGeminiFile
     fileType,
     fileSource: 1,
     blobId,
-    ...(localPreviewUrl
-      ? { url: localPreviewUrl, previewUrl: localPreviewUrl, thumbnailUrl: localPreviewUrl }
-      : {}),
   };
 }

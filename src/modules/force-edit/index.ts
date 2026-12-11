@@ -27,10 +27,11 @@ function injectStyles(): void {
   }
 }
 
-const enhancedCompanionSet = new WeakSet<Element>();
+const companionButtons = new WeakMap<Element, WeakRef<Element>>();
 
 function enhanceUserQueryElement(uqcEl: Element): void {
-  if (enhancedCompanionSet.has(uqcEl)) return;
+  const existingButton = companionButtons.get(uqcEl)?.deref();
+  if (existingButton && uqcEl.contains(existingButton)) return;
   const container = uqcEl.querySelector('.user-query-container');
   if (!container) return;
 
@@ -80,8 +81,8 @@ function enhanceUserQueryElement(uqcEl: Element): void {
         openUnifiedEditor(uqcEl);
       });
       actionsHost.appendChild(attachEditBtn);
+      companionButtons.set(uqcEl, new WeakRef(attachEditBtn));
     }
-    if (actionsHost) enhancedCompanionSet.add(uqcEl);
   }
 }
 

@@ -9,7 +9,7 @@ export type ExportListener = (
 ) => void;
 
 const logger = createLogger('BardNS');
-const exportListeners: ExportListener[] = [];
+const exportListeners = new Set<{ listener: ExportListener }>();
 
 let installed = false;
 let nsRef: NamespaceObj | undefined;
@@ -17,7 +17,7 @@ let rawNsTarget: NamespaceObj | undefined;
 
 function notifyKey(ns: NamespaceObj, key: string): void {
   const val = ns[key];
-  for (const listener of exportListeners) {
+  for (const { listener } of exportListeners) {
     try {
       listener(val, key, ns);
     } catch (err) {
@@ -51,6 +51,7 @@ function wrapNamespace(targetObj: NamespaceObj): NamespaceObj {
     const keys = Array.from(pendingKeys);
     pendingKeys.clear();
     for (const key of keys) {
+      if (exportListeners.size === 0) break;
       notifyKey(targetObj, key);
     }
   };
@@ -58,7 +59,7 @@ function wrapNamespace(targetObj: NamespaceObj): NamespaceObj {
   const proxy = new Proxy(targetObj, {
     set(target, prop, value, receiver) {
       const ok = Reflect.set(target, prop, value, receiver);
-      if (typeof prop === 'string' && exportListeners.length > 0) {
+      if (typeof prop === 'string' && exportListeners.size > 0) {
         pendingKeys.add(prop);
         if (!flushScheduled) {
           flushScheduled = true;
@@ -101,7 +102,7 @@ export function ensureBardNamespaceHook(): void {
     __DEBUG__ && logger.warn('defineProperty 劫持 default_BardChatUi 失败，降级为定时扫描:', err);
     const seenKeys = new Set<string>();
     const timer = setInterval(() => {
-      if (exportListeners.length === 0) { clearInterval(timer); return; }
+      if (exportListeners.size === 0) { clearInterval(timer); return; }
       const ns = pageWin.default_BardChatUi;
       if (!ns) return;
       rawNsTarget = ns;
@@ -117,14 +118,14 @@ export function ensureBardNamespaceHook(): void {
 }
 
 export function onNamespaceExport(listener: ExportListener): () => void {
-  exportListeners.push(listener);
+  const subscription = { listener };
+  exportListeners.add(subscription);
   ensureBardNamespaceHook();
   let active = true;
   const unsubscribe = () => {
     if (!active) return;
     active = false;
-    const idx = exportListeners.indexOf(listener);
-    if (idx >= 0) exportListeners.splice(idx, 1);
+    exportListeners.delete(subscription);
   };
   if (rawNsTarget) {
     for (const key of Object.keys(rawNsTarget)) {

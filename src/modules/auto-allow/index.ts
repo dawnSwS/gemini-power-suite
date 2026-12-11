@@ -209,6 +209,8 @@ export function initAutoAllow(config: SuiteConfig): void {
         rawResult?.subagentConversationId ||
         `${meta.selector}:${headerText}:${detailsText.slice(0, 120)}`;
 
+      // Defer further decisions to the user once this document reaches its limit.
+      if (processedKeys.size + inFlightKeys.size >= 200) return;
       if (processedKeys.has(dedupKey) || inFlightKeys.has(dedupKey)) return;
 
       const inspectContent = `${headerText}\n${detailsText}`;

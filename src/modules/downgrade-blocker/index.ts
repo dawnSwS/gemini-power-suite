@@ -5,7 +5,7 @@ import { onNamespaceExport, type NamespaceObj } from '../../core/bard-namespace'
 interface ModelInfo {
   id: string;
   title: string;
-  category: string | null;
+  category: string | number | null;
 }
 
 interface BlockerLogEntry {
@@ -56,7 +56,7 @@ export function initDowngradeBlocker(config: SuiteConfig): void {
     if (newModeId && newModeId !== curId) {
       const info = state.models.get(newModeId);
       config.lockedModelId = newModeId;
-      config.lockedCategory = info?.category || null;
+      config.lockedCategory = typeof info?.category === 'string' ? info.category : null;
       saveConfigValue('lockedModelId', config.lockedModelId);
       saveConfigValue('lockedCategory', config.lockedCategory);
       log('MANUAL_MODEL_SELECT', { from: curId, to: newModeId, title: info?.title });
@@ -368,14 +368,14 @@ export function initDowngradeBlocker(config: SuiteConfig): void {
         state.models.set(m[0], {
           id: m[0],
           title: String(m[2] || m[1] || m[0]),
-          category: typeof m[17] === 'string' ? m[17] : null,
+          category: typeof m[17] === 'string' || typeof m[17] === 'number' ? m[17] : null,
         });
       }
     }
     log('MODELS_LEARNED', Array.from(state.models.values()));
   }
 
-  function sanitizeVxUbXb(raw: string): string {
+  function sanitizeVxUbXb(raw: string, modify = config.guardEnabled): string {
     const data = extractBatch(raw, 'VxUbXb');
     const hasSignal =
       Array.isArray(data) &&
@@ -383,8 +383,8 @@ export function initDowngradeBlocker(config: SuiteConfig): void {
         (Array.isArray(data[5]) && data[5].length > 0) ||
         (Array.isArray(data[9]) && data[9].length > 0));
     if (!hasSignal) return raw;
-    log('VXUBXB_SIGNAL_INTERCEPTED', { raw: data, blocked: config.guardEnabled });
-    if (!config.guardEnabled) return raw;
+    log('VXUBXB_SIGNAL_INTERCEPTED', { raw: data, blocked: modify });
+    if (!modify) return raw;
     return raw.replace(
       /\["wrb\.fr","VxUbXb",".*?",null,null,null,"generic"\]/,
       '["wrb.fr","VxUbXb","[null,null,null,0,null,null,0,false,false]",null,null,null,"generic"]'
@@ -392,10 +392,10 @@ export function initDowngradeBlocker(config: SuiteConfig): void {
   }
 
   function guardHeader(val: string, url: string): string {
-    if (!config.guardEnabled || !config.lockedModelId) return val;
+    if (!config.guardEnabled || !config.lockedModelId || !config.lockedCategory) return val;
     try {
       const arr = JSON.parse(val) as unknown[];
-      if (Array.isArray(arr) && arr[4] && arr[4] !== config.lockedModelId) {
+      if (Array.isArray(arr) && typeof arr[14] === 'string' && arr[4] && arr[4] !== config.lockedModelId) {
         log('HEADER_REWRITTEN', { url, from: arr[4], to: config.lockedModelId }, true);
         arr[4] = config.lockedModelId;
         if (config.lockedCategory) arr[14] = config.lockedCategory;
@@ -412,6 +412,15 @@ export function initDowngradeBlocker(config: SuiteConfig): void {
   const origSetHeader = pageWin.XMLHttpRequest.prototype.setRequestHeader;
   const origSend = pageWin.XMLHttpRequest.prototype.send;
 
+  const pendingReads = new WeakMap<XMLHttpRequest, EventListener>();
+  function releaseRead(xhr: XMLHttpRequest): void {
+    const listener = pendingReads.get(xhr);
+    if (listener) {
+      xhr.removeEventListener('readystatechange', listener);
+      pendingReads.delete(xhr);
+    }
+  }
+
   pageWin.XMLHttpRequest.prototype.open = function (
     this: ExtendedXhr,
     method: string,
@@ -419,7 +428,9 @@ export function initDowngradeBlocker(config: SuiteConfig): void {
     ...rest: unknown[]
   ) {
     this.__gb_url = String(url || '');
-    return (origOpen as Function).call(this, method, url, ...rest);
+    const result = (origOpen as Function).call(this, method, url, ...rest);
+    releaseRead(this);
+    return result;
   };
 
   pageWin.XMLHttpRequest.prototype.setRequestHeader = function (
@@ -456,24 +467,25 @@ export function initDowngradeBlocker(config: SuiteConfig): void {
     const isOtAQ7b = url.includes('rpcids=otAQ7b');
     const isVxUbXb = !isOtAQ7b && url.includes('rpcids=VxUbXb');
     if (isOtAQ7b || isVxUbXb) {
-      this.addEventListener('readystatechange', () => {
+      const listener = () => {
         if (this.readyState !== 4) return;
+        releaseRead(this);
         try {
           const text = this.responseText;
           if (!text) return;
           if (isOtAQ7b) {
             learnOtAQ7b(text);
           } else {
-            const patched = sanitizeVxUbXb(text);
-            if (patched !== text) {
-              Object.defineProperty(this, 'responseText', { get: () => patched });
-              Object.defineProperty(this, 'response', { get: () => patched });
-            }
+            // Preserve native response getters so reused XHR instances never return stale bodies.
+            sanitizeVxUbXb(text, false);
           }
         } catch {
           // ignore binary/non-text XHR responses
         }
-      });
+      };
+      releaseRead(this);
+      pendingReads.set(this, listener);
+      this.addEventListener('readystatechange', listener);
     }
 
     return origSend.call(this, body);
@@ -500,7 +512,12 @@ export function initDowngradeBlocker(config: SuiteConfig): void {
         if (hdrs instanceof Headers) {
           needsCheck = hdrs.has(TARGET_HEADER);
         } else if (Array.isArray(hdrs)) {
-          needsCheck = hdrs.some(([k]) => k.toLowerCase() === TARGET_HEADER);
+          for (let i = 0; i < hdrs.length; i++) {
+            if (hdrs[i][0].toLowerCase() === TARGET_HEADER) {
+              needsCheck = true;
+              break;
+            }
+          }
         } else {
           for (const k in hdrs) {
             if (k.toLowerCase() === TARGET_HEADER) {
@@ -520,24 +537,12 @@ export function initDowngradeBlocker(config: SuiteConfig): void {
       }
 
       const isOtAQ7b = url.includes('rpcids=otAQ7b');
-      const isVxUbXb = !isOtAQ7b && url.includes('rpcids=VxUbXb');
       const promise = origFetch.call(this, input, init);
-      if (!isOtAQ7b && !isVxUbXb) return promise;
+      if (!isOtAQ7b) return promise;
 
       return promise.then(async (resp) => {
         const text = await resp.clone().text();
-        if (isOtAQ7b) {
-          learnOtAQ7b(text);
-        } else {
-          const patched = sanitizeVxUbXb(text);
-          if (patched !== text) {
-            return new Response(patched, {
-              status: resp.status,
-              statusText: resp.statusText,
-              headers: resp.headers,
-            });
-          }
-        }
+        learnOtAQ7b(text);
         return resp;
       });
     };
