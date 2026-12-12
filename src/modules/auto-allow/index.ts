@@ -38,12 +38,12 @@ interface RawConfirmationResult {
   [key: string]: unknown;
 }
 
-const TARGET_SELECTORS = new Set([
+const TARGET_SELECTOR_LIST = [
   'remy-confirmation-card',
   'remy-confirmation-card-v2',
-]);
+] as const;
 
-const TARGET_SELECTOR_QUERY = Array.from(TARGET_SELECTORS).join(', ');
+const TARGET_SELECTORS = new Set<string>(TARGET_SELECTOR_LIST);
 
 const AUTO_ALLOW_OPTIONS = {
   delayMs: 250,
@@ -115,9 +115,10 @@ export function initAutoAllow(config: SuiteConfig): void {
   const ctorMetaMap = new WeakMap<Function, ConfirmationCardMeta>();
   const hookedSelectors = new Set<string>();
   const seenInstances = new WeakSet<object>();
+  const handledElements = new WeakSet<Element>();
+  const attemptCounts = new WeakMap<object, number>();
   const inFlightKeys = new Set<string>();
   const processedKeys = new Set<string>();
-  const attemptCounts = new Map<string, number>();
   let unsubscribeExport: (() => void) | null = null;
 
   function findConfirmMethodKey(Ctor: Function): string | null {
@@ -212,6 +213,8 @@ export function initAutoAllow(config: SuiteConfig): void {
 
   function extractAndHandleElement(el: Element, preferredCtor?: Function): boolean {
     if (!el.isConnected) return false;
+    if (handledElements.has(el)) return true;
+
     const lv = getLViewFromElement(el);
     if (!lv) return false;
 
@@ -220,6 +223,7 @@ export function initAutoAllow(config: SuiteConfig): void {
       if (!meta) return false;
       const inst = lViewContainsInstance(lv, (item) => item instanceof preferredCtor, el);
       if (inst) {
+        handledElements.add(el);
         if (!seenInstances.has(inst)) {
           __DEBUG__ && logger.log(`从 DOM LView 捕获实例 <${meta.selector}>`);
           handleComponentInstance(inst, meta, el);
@@ -247,6 +251,7 @@ export function initAutoAllow(config: SuiteConfig): void {
 
     if (inst && matchedMeta) {
       const resolvedMeta: ConfirmationCardMeta = matchedMeta;
+      handledElements.add(el);
       hookComponentCtor(resolvedMeta.Ctor, 'dom-discovery');
       if (!seenInstances.has(inst)) {
         __DEBUG__ && logger.log(`从 DOM 监听捕获实例 <${resolvedMeta.selector}>`);
@@ -259,11 +264,16 @@ export function initAutoAllow(config: SuiteConfig): void {
   }
 
   function scanExistingDomInstances(Ctor?: Function, meta?: ConfirmationCardMeta): void {
-    if (typeof document === 'undefined' || !document.querySelectorAll) return;
-    const query = meta ? meta.selector : TARGET_SELECTOR_QUERY;
-    const els = document.querySelectorAll(query);
-    for (const el of els) {
-      extractAndHandleElement(el, Ctor);
+    if (typeof document === 'undefined' || !document.getElementsByTagName) return;
+    const tags = meta ? [meta.selector] : TARGET_SELECTOR_LIST;
+    for (const tag of tags) {
+      const els = document.getElementsByTagName(tag);
+      for (let i = 0; i < els.length; i++) {
+        const el = els[i];
+        if (!handledElements.has(el)) {
+          extractAndHandleElement(el, Ctor);
+        }
+      }
     }
   }
 
@@ -275,11 +285,12 @@ export function initAutoAllow(config: SuiteConfig): void {
     if (hostEl) {
       return !hostEl.isConnected;
     }
-    if (typeof document === 'undefined' || !document.querySelectorAll) return false;
-    const els = document.querySelectorAll(meta.selector);
+    if (typeof document === 'undefined' || !document.getElementsByTagName) return false;
+    const els = document.getElementsByTagName(meta.selector);
     if (els.length === 0) return true;
     let sawReadableLView = false;
-    for (const el of els) {
+    for (let i = 0; i < els.length; i++) {
+      const el = els[i];
       const lv = getLViewFromElement(el);
       if (lv) {
         sawReadableLView = true;
@@ -317,7 +328,6 @@ export function initAutoAllow(config: SuiteConfig): void {
 
   function recordProcessedKey(dedupKey: string): void {
     processedKeys.add(dedupKey);
-    attemptCounts.delete(dedupKey);
     if (processedKeys.size > 200) {
       const first = processedKeys.values().next().value;
       if (first !== undefined) processedKeys.delete(first);
@@ -334,12 +344,17 @@ export function initAutoAllow(config: SuiteConfig): void {
 
     const resultKey = getInputPropName(meta.cmpDef, 'remyConfirmationCardResult');
     const startTime = Date.now();
-    const maxWaitMs = 10000;
+    const maxWaitMs = 8000;
     const isLastTurnGraceMs = 1500;
+    const historicalDisabledGraceMs = 1500;
     let actionsFirstSeenAt = 0;
+    let disabledFirstSeenAt = 0;
+    let retryDelayMs = 80;
 
-    function scheduleRetry(delay = 80): boolean {
+    function scheduleRetry(minDelayMs = 0): boolean {
       if (Date.now() - startTime < maxWaitMs) {
+        const delay = Math.max(minDelayMs, retryDelayMs);
+        retryDelayMs = Math.min(Math.round(retryDelayMs * 1.8), 800);
         setTimeout(checkAndTrigger, delay);
         return true;
       }
@@ -402,10 +417,18 @@ export function initAutoAllow(config: SuiteConfig): void {
       }
 
       if (isActionDisabledOnInstance(inst, meta, targetAction)) {
+        if (!disabledFirstSeenAt) {
+          disabledFirstSeenAt = Date.now();
+        }
+        if (!isLastTurn && Date.now() - disabledFirstSeenAt >= historicalDisabledGraceMs) {
+          __DEBUG__ && logger.log(`历史卡片按钮保持禁用态，停止轮询 (${meta.selector})`);
+          return;
+        }
         if (scheduleRetry(120)) return;
         __DEBUG__ && logger.log(`按钮长期处于组件禁用态，跳过 (${meta.selector})`);
         return;
       }
+      disabledFirstSeenAt = 0;
 
       const turn = readSignalOrValue<{ response?: { turnId?: string } }>(inst, 'turn');
       const headerText = (
@@ -493,8 +516,8 @@ export function initAutoAllow(config: SuiteConfig): void {
           return;
         }
 
-        const attempts = (attemptCounts.get(dedupKey) || 0) + 1;
-        attemptCounts.set(dedupKey, attempts);
+        const attempts = (attemptCounts.get(inst) || 0) + 1;
+        attemptCounts.set(inst, attempts);
 
         try {
           __DEBUG__ && logger.log(
@@ -576,54 +599,66 @@ export function initAutoAllow(config: SuiteConfig): void {
   function installDomFallbackObserver(): void {
     if (typeof document === 'undefined' || typeof MutationObserver === 'undefined') return;
 
-    const pendingEls = new Set<Element>();
-    let flushScheduled = false;
+    const liveCollections = TARGET_SELECTOR_LIST.map((tag) =>
+      document.getElementsByTagName(tag)
+    );
+    let scanTimer: ReturnType<typeof setTimeout> | null = null;
 
-    const flushElements = () => {
-      flushScheduled = false;
-      const batch = Array.from(pendingEls);
-      pendingEls.clear();
-      for (const el of batch) {
-        if (!el.isConnected) continue;
-        if (!extractAndHandleElement(el)) {
-          setTimeout(() => {
-            if (el.isConnected) extractAndHandleElement(el);
-          }, 80);
+    const hasUnhandledCard = (): boolean => {
+      for (const col of liveCollections) {
+        for (let i = 0; i < col.length; i++) {
+          if (!handledElements.has(col[i])) return true;
         }
       }
+      return false;
     };
 
-    const enqueueElement = (el: Element) => {
-      pendingEls.add(el);
-      if (!flushScheduled) {
-        flushScheduled = true;
-        queueMicrotask(flushElements);
-      }
-    };
-
-    const observer = new MutationObserver((mutations) => {
+    const runDomScan = () => {
+      scanTimer = null;
       if (!config.autoAllowEnabled) return;
-      for (const m of mutations) {
-        for (const node of m.addedNodes) {
-          if (node.nodeType !== 1) continue;
-          const el = node as Element;
-          if (TARGET_SELECTORS.has(el.tagName.toLowerCase())) {
-            enqueueElement(el);
-          } else if (el.childElementCount > 0) {
-            const matches = el.querySelectorAll(TARGET_SELECTOR_QUERY);
-            for (const match of matches) {
-              enqueueElement(match);
-            }
+      let anyPendingLView = false;
+      for (const col of liveCollections) {
+        for (let i = 0; i < col.length; i++) {
+          const el = col[i];
+          if (!handledElements.has(el) && !extractAndHandleElement(el)) {
+            anyPendingLView = true;
           }
         }
       }
+      if (anyPendingLView) {
+        scanTimer = setTimeout(() => {
+          scanTimer = null;
+          if (!config.autoAllowEnabled) return;
+          for (const col of liveCollections) {
+            for (let i = 0; i < col.length; i++) {
+              const el = col[i];
+              if (!handledElements.has(el)) {
+                extractAndHandleElement(el);
+              }
+            }
+          }
+        }, 120);
+      }
+    };
+
+    const scheduleDomScan = () => {
+      if (scanTimer !== null) return;
+      scanTimer = setTimeout(runDomScan, 150);
+    };
+
+    const observer = new MutationObserver(() => {
+      if (!config.autoAllowEnabled || scanTimer !== null) return;
+      if (!hasUnhandledCard()) return;
+      scheduleDomScan();
     });
 
     const attach = () => {
       const root = document.body || document.documentElement;
       if (!root) return;
       observer.observe(root, { childList: true, subtree: true });
-      scanExistingDomInstances();
+      if (hasUnhandledCard()) {
+        runDomScan();
+      }
     };
 
     if (document.body || document.documentElement) {
