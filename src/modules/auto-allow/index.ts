@@ -4,32 +4,46 @@ import { onNamespaceExport } from '../../core/bard-namespace';
 import {
   findIvyComponentBySelectors,
   getInputPropName,
+  getLViewFromElement,
   readSignalOrValue,
   type IvyComponentMeta,
 } from '../../core/angular-ivy';
+
+interface BobbinActionPayload {
+  verb?: string;
+  taskId?: string;
+  value?: string;
+}
 
 interface ActionItem {
   label?: string;
   isDisabled?: boolean;
   userQuery?: string;
+  output?: unknown;
+  [key: string]: unknown;
 }
 
 interface ConfirmationCardMeta extends IvyComponentMeta {
   factoryKey: string;
   confirmMethodKey: string;
+  disabledMethodKey: string | null;
 }
 
 interface RawConfirmationResult {
   requiresAgentAuthentication?: boolean;
   headerText?: string;
+  bodyText?: string;
   collapsedDetails?: Array<{ headerText?: string; bodyText?: string }>;
   subagentConversationId?: string;
+  [key: string]: unknown;
 }
 
 const TARGET_SELECTORS = new Set([
   'remy-confirmation-card',
   'remy-confirmation-card-v2',
 ]);
+
+const TARGET_SELECTOR_QUERY = Array.from(TARGET_SELECTORS).join(', ');
 
 const AUTO_ALLOW_OPTIONS = {
   delayMs: 250,
@@ -47,13 +61,63 @@ const AUTO_ALLOW_OPTIONS = {
 
 const logger = createLogger('AutoAllow', AUTO_ALLOW_OPTIONS.debug);
 
+function getBobbinAction(action: ActionItem | null | undefined): BobbinActionPayload | null {
+  if (!action || typeof action !== 'object') return null;
+  for (const val of Object.values(action)) {
+    if (
+      val &&
+      typeof val === 'object' &&
+      typeof (val as { verb?: unknown }).verb === 'string' &&
+      typeof (val as { taskId?: unknown }).taskId === 'string'
+    ) {
+      return val as BobbinActionPayload;
+    }
+  }
+  return null;
+}
+
+function findBobbinKey(rawResult: RawConfirmationResult | null | undefined): string | null {
+  if (!rawResult || typeof rawResult !== 'object') return null;
+  for (const val of Object.values(rawResult)) {
+    if (typeof val === 'string' && val.startsWith('bobbin:')) {
+      return val;
+    }
+  }
+  return null;
+}
+
+function lViewContainsInstance(
+  lv: unknown[] | null,
+  matcher: (item: object) => boolean,
+  hostEl?: Element
+): Record<string, unknown> | null {
+  if (!Array.isArray(lv)) return null;
+  for (const item of lv) {
+    if (item && typeof item === 'object') {
+      if (!Array.isArray(item) && matcher(item)) {
+        return item as Record<string, unknown>;
+      }
+      if (Array.isArray(item) && (!hostEl || item[0] === hostEl)) {
+        for (const nested of item) {
+          if (nested && typeof nested === 'object' && !Array.isArray(nested) && matcher(nested)) {
+            return nested as Record<string, unknown>;
+          }
+        }
+      }
+    }
+  }
+  return null;
+}
+
 export function initAutoAllow(config: SuiteConfig): void {
   if (!config.autoAllowEnabled) return;
   const hookedCtors = new WeakSet<Function>();
+  const ctorMetaMap = new WeakMap<Function, ConfirmationCardMeta>();
   const hookedSelectors = new Set<string>();
   const seenInstances = new WeakSet<object>();
   const inFlightKeys = new Set<string>();
   const processedKeys = new Set<string>();
+  const attemptCounts = new Map<string, number>();
   let unsubscribeExport: (() => void) | null = null;
 
   function findConfirmMethodKey(Ctor: Function): string | null {
@@ -84,41 +148,160 @@ export function initAutoAllow(config: SuiteConfig): void {
     return null;
   }
 
-  function scanExistingDomInstances(Ctor: Function, meta: ConfirmationCardMeta): void {
-    if (typeof document === 'undefined' || !document.querySelectorAll) return;
-    const els = document.querySelectorAll(meta.selector);
-    for (const el of els) {
-      const ctx = el.__ngContext__;
-      if (!Array.isArray(ctx)) continue;
-      for (const item of ctx) {
-        if (item && typeof item === 'object' && item instanceof Ctor) {
-          __DEBUG__ && logger.log(`从现有 DOM 中补捕获首次渲染实例 <${meta.selector}>`);
-          handleComponentInstance(item as Record<string, unknown>, meta);
-        }
+  function findDisabledMethodKey(Ctor: Function, confirmMethodKey: string): string | null {
+    const proto = Ctor.prototype as Record<string, unknown> | undefined;
+    if (!proto) return null;
+
+    const confirmFn = proto[confirmMethodKey];
+    if (typeof confirmFn === 'function') {
+      const src = Function.prototype.toString.call(confirmFn);
+      const m = src.match(/if\s*\(\s*!\s*this\.([A-Za-z0-9_$]+)\s*\(/);
+      if (m && typeof proto[m[1]] === 'function') {
+        return m[1];
       }
+    }
+
+    for (const key of Object.getOwnPropertyNames(proto)) {
+      if (key === 'constructor' || key === confirmMethodKey) continue;
+      const fn = proto[key];
+      if (typeof fn !== 'function') continue;
+      const src = Function.prototype.toString.call(fn);
+      if (src.includes('.isDisabled') && src.includes('this.') && src.length < 180) {
+        return key;
+      }
+    }
+
+    return null;
+  }
+
+  function resolveMetaForCtor(Ctor: Function): ConfirmationCardMeta | null {
+    const cached = ctorMetaMap.get(Ctor);
+    if (cached) return cached;
+
+    const baseMeta = findIvyComponentBySelectors(Ctor, TARGET_SELECTORS);
+    if (!baseMeta || !baseMeta.factoryKey) return null;
+
+    const confirmMethodKey = findConfirmMethodKey(Ctor);
+    if (!confirmMethodKey) return null;
+
+    const meta: ConfirmationCardMeta = {
+      ...baseMeta,
+      factoryKey: baseMeta.factoryKey,
+      confirmMethodKey,
+      disabledMethodKey: findDisabledMethodKey(Ctor, confirmMethodKey),
+    };
+    ctorMetaMap.set(Ctor, meta);
+    return meta;
+  }
+
+  function isActionDisabledOnInstance(
+    inst: Record<string, unknown>,
+    meta: ConfirmationCardMeta,
+    action: ActionItem
+  ): boolean {
+    if (action.isDisabled) return true;
+    if (!meta.disabledMethodKey) return false;
+    const fn = inst[meta.disabledMethodKey];
+    if (typeof fn !== 'function') return false;
+    try {
+      return Boolean((fn as (a: ActionItem) => unknown).call(inst, action));
+    } catch {
+      return false;
     }
   }
 
-  function isInstanceDetached(inst: object, meta: ConfirmationCardMeta): boolean {
+  function extractAndHandleElement(el: Element, preferredCtor?: Function): boolean {
+    if (!el.isConnected) return false;
+    const lv = getLViewFromElement(el);
+    if (!lv) return false;
+
+    if (preferredCtor) {
+      const meta = resolveMetaForCtor(preferredCtor);
+      if (!meta) return false;
+      const inst = lViewContainsInstance(lv, (item) => item instanceof preferredCtor, el);
+      if (inst) {
+        if (!seenInstances.has(inst)) {
+          __DEBUG__ && logger.log(`从 DOM LView 捕获实例 <${meta.selector}>`);
+          handleComponentInstance(inst, meta, el);
+        }
+        return true;
+      }
+      return false;
+    }
+
+    let matchedMeta: ConfirmationCardMeta | null = null;
+    const inst = lViewContainsInstance(
+      lv,
+      (item) => {
+        const ctor = (item as { constructor?: unknown }).constructor;
+        if (typeof ctor !== 'function') return false;
+        const meta = resolveMetaForCtor(ctor);
+        if (meta) {
+          matchedMeta = meta;
+          return true;
+        }
+        return false;
+      },
+      el
+    );
+
+    if (inst && matchedMeta) {
+      const resolvedMeta: ConfirmationCardMeta = matchedMeta;
+      hookComponentCtor(resolvedMeta.Ctor, 'dom-discovery');
+      if (!seenInstances.has(inst)) {
+        __DEBUG__ && logger.log(`从 DOM 监听捕获实例 <${resolvedMeta.selector}>`);
+        handleComponentInstance(inst, resolvedMeta, el);
+      }
+      return true;
+    }
+
+    return false;
+  }
+
+  function scanExistingDomInstances(Ctor?: Function, meta?: ConfirmationCardMeta): void {
+    if (typeof document === 'undefined' || !document.querySelectorAll) return;
+    const query = meta ? meta.selector : TARGET_SELECTOR_QUERY;
+    const els = document.querySelectorAll(query);
+    for (const el of els) {
+      extractAndHandleElement(el, Ctor);
+    }
+  }
+
+  function isInstanceDetached(
+    inst: object,
+    meta: ConfirmationCardMeta,
+    hostEl?: Element
+  ): boolean {
+    if (hostEl) {
+      return !hostEl.isConnected;
+    }
     if (typeof document === 'undefined' || !document.querySelectorAll) return false;
     const els = document.querySelectorAll(meta.selector);
     if (els.length === 0) return true;
-    let sawReadableContext = false;
+    let sawReadableLView = false;
     for (const el of els) {
-      const ctx = el.__ngContext__;
-      if (Array.isArray(ctx)) {
-        sawReadableContext = true;
-        if (ctx.includes(inst)) {
+      const lv = getLViewFromElement(el);
+      if (lv) {
+        sawReadableLView = true;
+        if (lViewContainsInstance(lv, (item) => item === inst, el)) {
           return !el.isConnected;
         }
       }
     }
-    return sawReadableContext;
+    return sawReadableLView;
   }
 
   function pickTargetAction(actions: unknown): ActionItem | null {
     if (!Array.isArray(actions)) return null;
     const typed = actions as ActionItem[];
+
+    const bobbinApprove = typed.find((a) => {
+      if (!a || a.isDisabled) return false;
+      const bobbin = getBobbinAction(a);
+      return bobbin?.verb === 'APPROVE';
+    });
+    if (bobbinApprove) return bobbinApprove;
+
     return (
       typed.find(
         (a) =>
@@ -132,22 +315,32 @@ export function initAutoAllow(config: SuiteConfig): void {
     );
   }
 
+  function recordProcessedKey(dedupKey: string): void {
+    processedKeys.add(dedupKey);
+    attemptCounts.delete(dedupKey);
+    if (processedKeys.size > 200) {
+      const first = processedKeys.values().next().value;
+      if (first !== undefined) processedKeys.delete(first);
+    }
+  }
+
   function handleComponentInstance(
     inst: Record<string, unknown>,
-    meta: ConfirmationCardMeta
+    meta: ConfirmationCardMeta,
+    hostEl?: Element
   ): void {
     if (!config.autoAllowEnabled || !inst || seenInstances.has(inst)) return;
     seenInstances.add(inst);
 
     const resultKey = getInputPropName(meta.cmpDef, 'remyConfirmationCardResult');
     const startTime = Date.now();
-    const maxWaitMs = 6000;
+    const maxWaitMs = 10000;
     const isLastTurnGraceMs = 1500;
     let actionsFirstSeenAt = 0;
 
-    function scheduleRetry(): boolean {
+    function scheduleRetry(delay = 80): boolean {
       if (Date.now() - startTime < maxWaitMs) {
-        setTimeout(checkAndTrigger, 80);
+        setTimeout(checkAndTrigger, delay);
         return true;
       }
       return false;
@@ -155,9 +348,10 @@ export function initAutoAllow(config: SuiteConfig): void {
 
     function checkAndTrigger(): void {
       if (!config.autoAllowEnabled) return;
+      if (hostEl && !hostEl.isConnected) return;
 
       const actions = readSignalOrValue<ActionItem[]>(inst, 'groupedPrimaryActions');
-      const isLastTurn = readSignalOrValue<boolean>(inst, 'isLastTurn');
+      const isLastTurn = Boolean(readSignalOrValue<boolean>(inst, 'isLastTurn'));
 
       if (!Array.isArray(actions) || actions.length === 0) {
         scheduleRetry();
@@ -168,7 +362,21 @@ export function initAutoAllow(config: SuiteConfig): void {
         actionsFirstSeenAt = Date.now();
       }
 
-      if (!isLastTurn) {
+      const rawResult = resultKey
+        ? readSignalOrValue<RawConfirmationResult>(inst, resultKey)
+        : null;
+
+      if (AUTO_ALLOW_OPTIONS.skipAgentAuth && rawResult?.requiresAgentAuthentication) {
+        __DEBUG__ && logger.warn('检测到需要账号/密码授权的操作卡片，按安全策略跳过自动允许。');
+        return;
+      }
+
+      const targetAction = pickTargetAction(actions);
+      const hasSubagent = Boolean(rawResult?.subagentConversationId);
+      const hasBobbin = Boolean(targetAction && getBobbinAction(targetAction));
+      const isActiveCard = isLastTurn || hasSubagent || hasBobbin;
+
+      if (!isActiveCard) {
         if (Date.now() - actionsFirstSeenAt < isLastTurnGraceMs && scheduleRetry()) {
           return;
         }
@@ -176,11 +384,26 @@ export function initAutoAllow(config: SuiteConfig): void {
         return;
       }
 
-      const rawResult = resultKey
-        ? readSignalOrValue<RawConfirmationResult>(inst, resultKey)
-        : null;
-      if (AUTO_ALLOW_OPTIONS.skipAgentAuth && rawResult?.requiresAgentAuthentication) {
-        __DEBUG__ && logger.warn('检测到需要账号/密码授权的操作卡片，按安全策略跳过自动允许。');
+      if (!targetAction) {
+        const hasPendingDisabledOrEmpty = actions.some(
+          (a) =>
+            a &&
+            (!a.label ||
+              (a.isDisabled &&
+                (AUTO_ALLOW_OPTIONS.fallbackToFirstPrimary ||
+                  getBobbinAction(a)?.verb === 'APPROVE' ||
+                  AUTO_ALLOW_OPTIONS.allowLabelRegex.test((a.label || '').trim()))))
+        );
+        if (hasPendingDisabledOrEmpty && scheduleRetry()) {
+          return;
+        }
+        __DEBUG__ && logger.log('未找到符合条件的确认按钮动作：', actions);
+        return;
+      }
+
+      if (isActionDisabledOnInstance(inst, meta, targetAction)) {
+        if (scheduleRetry(120)) return;
+        __DEBUG__ && logger.log(`按钮长期处于组件禁用态，跳过 (${meta.selector})`);
         return;
       }
 
@@ -204,10 +427,15 @@ export function initAutoAllow(config: SuiteConfig): void {
             .trim()
         : '';
 
-      const dedupKey =
-        turn?.response?.turnId ||
-        rawResult?.subagentConversationId ||
-        `${meta.selector}:${headerText}:${detailsText.slice(0, 120)}`;
+      const bobbinKey = findBobbinKey(rawResult);
+      const turnId = turn?.response?.turnId || '';
+      const subagentId = rawResult?.subagentConversationId || '';
+      const actionSig = actions
+        .map((a) => `${(a?.label || '').trim()}:${(a?.userQuery || '').slice(0, 40)}`)
+        .join('|');
+      const dedupKey = bobbinKey
+        ? `${meta.selector}:${bobbinKey}`
+        : `${meta.selector}:${turnId}:${subagentId}:${headerText}:${detailsText.slice(0, 120)}:${actionSig}`;
 
       // Defer further decisions to the user once this document reaches its limit.
       if (processedKeys.size + inFlightKeys.size >= 200) return;
@@ -221,27 +449,9 @@ export function initAutoAllow(config: SuiteConfig): void {
             headerText,
             detailsText
           );
-          processedKeys.add(dedupKey);
-          if (processedKeys.size > 200) { const first = processedKeys.values().next().value; if (first !== undefined) processedKeys.delete(first); }
+          recordProcessedKey(dedupKey);
           return;
         }
-      }
-
-      const targetAction = pickTargetAction(actions);
-      if (!targetAction) {
-        const hasPendingDisabledOrEmpty = actions.some(
-          (a) =>
-            a &&
-            (!a.label ||
-              (a.isDisabled &&
-                (AUTO_ALLOW_OPTIONS.fallbackToFirstPrimary ||
-                  AUTO_ALLOW_OPTIONS.allowLabelRegex.test((a.label || '').trim()))))
-        );
-        if (hasPendingDisabledOrEmpty && scheduleRetry()) {
-          return;
-        }
-        __DEBUG__ && logger.log('未找到符合条件的确认按钮动作：', actions);
-        return;
       }
 
       inFlightKeys.add(dedupKey);
@@ -250,27 +460,42 @@ export function initAutoAllow(config: SuiteConfig): void {
         inFlightKeys.delete(dedupKey);
         if (!config.autoAllowEnabled || processedKeys.has(dedupKey)) return;
 
-        if (isInstanceDetached(inst, meta)) {
+        if (isInstanceDetached(inst, meta, hostEl)) {
           __DEBUG__ && logger.log(
             `实例已脱离 DOM（可能发生新对话路由重挂载），放弃旧实例并等待新实例 (${meta.selector})`
           );
           return;
         }
 
-        if (!readSignalOrValue<boolean>(inst, 'isLastTurn')) {
-          __DEBUG__ && logger.log(`延迟后 isLastTurn 变为 false，取消本次触发 (${meta.selector})`);
-          return;
-        }
-
         const freshActions = readSignalOrValue<ActionItem[]>(inst, 'groupedPrimaryActions');
         const freshTarget = pickTargetAction(freshActions) || targetAction;
-        if (!freshTarget || freshTarget.isDisabled) {
-          __DEBUG__ && logger.log('延迟后目标按钮不可用，稍后重试');
-          scheduleRetry();
+        if (!freshTarget) {
+          scheduleRetry(120);
           return;
         }
 
-        processedKeys.add(dedupKey);
+        const freshIsLastTurn = Boolean(readSignalOrValue<boolean>(inst, 'isLastTurn'));
+        const freshRaw = resultKey
+          ? readSignalOrValue<RawConfirmationResult>(inst, resultKey)
+          : rawResult;
+        const freshActive =
+          freshIsLastTurn ||
+          Boolean(freshRaw?.subagentConversationId) ||
+          Boolean(getBobbinAction(freshTarget));
+        if (!freshActive) {
+          __DEBUG__ && logger.log(`延迟后卡片不再活跃，取消本次触发 (${meta.selector})`);
+          return;
+        }
+
+        if (isActionDisabledOnInstance(inst, meta, freshTarget)) {
+          __DEBUG__ && logger.log(`延迟后目标按钮仍处于组件禁用态，继续重试 (${meta.selector})`);
+          scheduleRetry(120);
+          return;
+        }
+
+        const attempts = (attemptCounts.get(dedupKey) || 0) + 1;
+        attemptCounts.set(dedupKey, attempts);
+
         try {
           __DEBUG__ && logger.log(
             `直接调用组件方法 ${meta.selector}.${meta.confirmMethodKey}() ->`,
@@ -278,14 +503,32 @@ export function initAutoAllow(config: SuiteConfig): void {
               headerText,
               actionLabel: freshTarget.label,
               userQuery: freshTarget.userQuery,
+              bobbinVerb: getBobbinAction(freshTarget)?.verb,
               turnId: turn?.response?.turnId,
+              subagentConversationId: freshRaw?.subagentConversationId,
             }
           );
           const confirmFn = inst[meta.confirmMethodKey] as (action: ActionItem) => void;
           confirmFn.call(inst, freshTarget);
+
+          const accepted =
+            !meta.disabledMethodKey ||
+            isActionDisabledOnInstance(inst, meta, freshTarget) ||
+            attempts >= 2;
+
+          if (accepted) {
+            recordProcessedKey(dedupKey);
+          } else {
+            __DEBUG__ && logger.log(`确认调用未立即生效，稍后重试 (${meta.selector})`);
+            scheduleRetry(150);
+          }
         } catch (err) {
           __DEBUG__ && logger.warn('调用确认方法失败：', err);
-          processedKeys.delete(dedupKey);
+          if (attempts >= 2) {
+            recordProcessedKey(dedupKey);
+          } else {
+            scheduleRetry(150);
+          }
         }
       }, AUTO_ALLOW_OPTIONS.delayMs);
     }
@@ -296,17 +539,8 @@ export function initAutoAllow(config: SuiteConfig): void {
   function hookComponentCtor(Ctor: unknown, exportName: string): void {
     if (typeof Ctor !== 'function' || hookedCtors.has(Ctor)) return;
 
-    const baseMeta = findIvyComponentBySelectors(Ctor, TARGET_SELECTORS);
-    if (!baseMeta || !baseMeta.factoryKey) return;
-
-    const confirmMethodKey = findConfirmMethodKey(Ctor);
-    if (!confirmMethodKey) return;
-
-    const meta: ConfirmationCardMeta = {
-      ...baseMeta,
-      factoryKey: baseMeta.factoryKey,
-      confirmMethodKey,
-    };
+    const meta = resolveMetaForCtor(Ctor);
+    if (!meta) return;
 
     hookedCtors.add(Ctor);
     hookedSelectors.add(meta.selector);
@@ -332,11 +566,71 @@ export function initAutoAllow(config: SuiteConfig): void {
     }
 
     __DEBUG__ && logger.log(
-      `成功 Hook 组件 <${meta.selector}> (export=${exportName}, factory=${meta.factoryKey}, confirmMethod=${meta.confirmMethodKey})`
+      `成功 Hook 组件 <${meta.selector}> (export=${exportName}, factory=${meta.factoryKey}, confirmMethod=${meta.confirmMethodKey}, disabledMethod=${meta.disabledMethodKey})`
     );
 
     scanExistingDomInstances(Ctor, meta);
     setTimeout(() => scanExistingDomInstances(Ctor, meta), 150);
+  }
+
+  function installDomFallbackObserver(): void {
+    if (typeof document === 'undefined' || typeof MutationObserver === 'undefined') return;
+
+    const pendingEls = new Set<Element>();
+    let flushScheduled = false;
+
+    const flushElements = () => {
+      flushScheduled = false;
+      const batch = Array.from(pendingEls);
+      pendingEls.clear();
+      for (const el of batch) {
+        if (!el.isConnected) continue;
+        if (!extractAndHandleElement(el)) {
+          setTimeout(() => {
+            if (el.isConnected) extractAndHandleElement(el);
+          }, 80);
+        }
+      }
+    };
+
+    const enqueueElement = (el: Element) => {
+      pendingEls.add(el);
+      if (!flushScheduled) {
+        flushScheduled = true;
+        queueMicrotask(flushElements);
+      }
+    };
+
+    const observer = new MutationObserver((mutations) => {
+      if (!config.autoAllowEnabled) return;
+      for (const m of mutations) {
+        for (const node of m.addedNodes) {
+          if (node.nodeType !== 1) continue;
+          const el = node as Element;
+          if (TARGET_SELECTORS.has(el.tagName.toLowerCase())) {
+            enqueueElement(el);
+          } else if (el.childElementCount > 0) {
+            const matches = el.querySelectorAll(TARGET_SELECTOR_QUERY);
+            for (const match of matches) {
+              enqueueElement(match);
+            }
+          }
+        }
+      }
+    });
+
+    const attach = () => {
+      const root = document.body || document.documentElement;
+      if (!root) return;
+      observer.observe(root, { childList: true, subtree: true });
+      scanExistingDomInstances();
+    };
+
+    if (document.body || document.documentElement) {
+      attach();
+    } else {
+      document.addEventListener('DOMContentLoaded', attach, { once: true });
+    }
   }
 
   unsubscribeExport = onNamespaceExport((val, exportName) => {
@@ -347,4 +641,6 @@ export function initAutoAllow(config: SuiteConfig): void {
   if (hookedSelectors.size >= TARGET_SELECTORS.size) {
     unsubscribeExport();
   }
+
+  installDomFallbackObserver();
 }
