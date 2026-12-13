@@ -15,10 +15,16 @@ interface BlockerLogEntry {
 }
 
 type HookedFn = Function & { __gb_hooked?: boolean };
-type ExtendedXhr = XMLHttpRequest & { __gb_url?: string };
+type ExtendedXhr = XMLHttpRequest & {
+  __gb_url?: string;
+  __gb_isVxUbXb?: boolean;
+};
 
-const AUTO_BLOCK_REASONS = new Set([2, 3, 4, 6, 7, 8]);
 const ARROW_CALL_RE = /\.[a-zA-Z0-9_$]+\(\(\)=>/;
+const MODEL_ID_HEX_RE = /^[0-9a-f]{16}$/i;
+const VXUBXB_ENTRY_RE = /\["wrb\.fr","VxUbXb",".*?",null,null,null,"generic"\]/;
+const VXUBXB_CLEAN_ENTRY =
+  '["wrb.fr","VxUbXb","[null,null,null,0,null,null,0,false,false]",null,null,null,"generic"]';
 
 export function initDowngradeBlocker(config: SuiteConfig): void {
   const state = {
@@ -28,7 +34,7 @@ export function initDowngradeBlocker(config: SuiteConfig): void {
       serviceClass: null as string | null,
       modeIdProp: 'u7',
       reasonProp: 'Ba',
-      depthProp: 'Ia',
+      depthProp: 'La',
       qoaMethod: 'Qoa',
       setterMethod: 'LJ',
       uaProp: 'Ua',
@@ -46,9 +52,9 @@ export function initDowngradeBlocker(config: SuiteConfig): void {
   function isBlockedReason(reason: number | undefined, inQoa: number): boolean {
     if (!config.guardEnabled) return false;
     if (reason === 1) return false;
-    if (reason !== undefined && AUTO_BLOCK_REASONS.has(reason)) return true;
-    if (reason === 5 && config.blockReason5) return true;
-    if (reason === undefined && inQoa > 0) return true;
+    if (reason === 5) return config.blockReason5;
+    if (reason !== undefined) return true;
+    if (inQoa > 0) return true;
     return false;
   }
 
@@ -56,10 +62,18 @@ export function initDowngradeBlocker(config: SuiteConfig): void {
     if (newModeId && newModeId !== curId) {
       const info = state.models.get(newModeId);
       config.lockedModelId = newModeId;
-      config.lockedCategory = typeof info?.category === 'string' ? info.category : null;
+      config.lockedCategory =
+        typeof info?.category === 'string' || typeof info?.category === 'number'
+          ? info.category
+          : null;
       saveConfigValue('lockedModelId', config.lockedModelId);
       saveConfigValue('lockedCategory', config.lockedCategory);
-      log('MANUAL_MODEL_SELECT', { from: curId, to: newModeId, title: info?.title });
+      log('MANUAL_MODEL_SELECT', {
+        from: curId,
+        to: newModeId,
+        title: info?.title,
+        category: config.lockedCategory,
+      });
     }
   }
 
@@ -125,6 +139,27 @@ export function initDowngradeBlocker(config: SuiteConfig): void {
         const inQoa = (this?.[state.props.depthProp] as number | undefined) || 0;
 
         if (!curId) {
+          if (
+            config.guardEnabled &&
+            config.lockedModelId &&
+            newModeId &&
+            newModeId !== config.lockedModelId &&
+            isBlockedReason(reason, inQoa) &&
+            (state.models.size === 0 || state.models.has(config.lockedModelId))
+          ) {
+            log(
+              'BLOCKED_WL_INIT_OVERRIDE',
+              {
+                sym: symLabel,
+                reason,
+                inQoa,
+                blockedTarget: newModeId,
+                kept: config.lockedModelId,
+              },
+              true
+            );
+            return orig.call(this, config.lockedModelId);
+          }
           return orig.call(this, newModeId);
         }
 
@@ -150,6 +185,17 @@ export function initDowngradeBlocker(config: SuiteConfig): void {
           return;
         }
 
+        if (newModeId && newModeId !== curId) {
+          log('ALLOWED_WL_SWITCH', {
+            sym: symLabel,
+            reason,
+            inQoa,
+            from: curId,
+            to: newModeId,
+            toTitle: state.models.get(newModeId)?.title,
+          });
+        }
+
         return orig.call(this, newModeId);
       };
       wrapped.__gb_hooked = true;
@@ -173,6 +219,27 @@ export function initDowngradeBlocker(config: SuiteConfig): void {
   }
 
   const FINGERPRINTS: FingerprintRule[] = [
+    {
+      role: 'Lve_IsQuotaDisabled',
+      match: (s) =>
+        s.length < 240 &&
+        s.includes('.some(') &&
+        s.includes('.qP())!==') &&
+        s.includes('.nea'),
+      wrap: (orig, sym) =>
+        function (this: unknown, ...args: unknown[]) {
+          const result = orig.apply(this, args);
+          if (config.guardEnabled && result) {
+            log(
+              'BLOCKED_LVE_QUOTA_CHECK',
+              { sym, category: args[0], surface: args[2] },
+              true
+            );
+            return false;
+          }
+          return result;
+        },
+    },
     {
       role: 'Lpe_QuotaFallback',
       match: (s) => s.includes('is quota-disabled. Falling back to'),
@@ -344,6 +411,10 @@ export function initDowngradeBlocker(config: SuiteConfig): void {
   }
 
   // ========== 协议层解析与兜底拦截 ==========
+  function isRpcUrl(url: string, rpcId: string): boolean {
+    return url.includes('rpcids=') && url.includes(rpcId);
+  }
+
   function extractBatch(raw: string, rpcId: string): unknown {
     try {
       const idx = raw.indexOf(`"wrb.fr","${rpcId}"`);
@@ -372,6 +443,16 @@ export function initDowngradeBlocker(config: SuiteConfig): void {
         });
       }
     }
+    if (config.lockedModelId && config.lockedCategory === null) {
+      const lockedInfo = state.models.get(config.lockedModelId);
+      if (
+        lockedInfo &&
+        (typeof lockedInfo.category === 'string' || typeof lockedInfo.category === 'number')
+      ) {
+        config.lockedCategory = lockedInfo.category;
+        saveConfigValue('lockedCategory', config.lockedCategory);
+      }
+    }
     log('MODELS_LEARNED', Array.from(state.models.values()));
   }
 
@@ -385,20 +466,85 @@ export function initDowngradeBlocker(config: SuiteConfig): void {
     if (!hasSignal) return raw;
     log('VXUBXB_SIGNAL_INTERCEPTED', { raw: data, blocked: modify });
     if (!modify) return raw;
-    return raw.replace(
-      /\["wrb\.fr","VxUbXb",".*?",null,null,null,"generic"\]/,
-      '["wrb.fr","VxUbXb","[null,null,null,0,null,null,0,false,false]",null,null,null,"generic"]'
+
+    const match = VXUBXB_ENTRY_RE.exec(raw);
+    if (!match) return raw;
+
+    const delta = VXUBXB_CLEAN_ENTRY.length - match[0].length;
+    const matchStart = match.index;
+    const lineStart = raw.lastIndexOf('\n', matchStart) + 1;
+    let patched =
+      raw.slice(0, matchStart) +
+      VXUBXB_CLEAN_ENTRY +
+      raw.slice(matchStart + match[0].length);
+
+    // 同步修正 batchexecute rt=c 分块长度行，防止长度不匹配导致前端解析中断
+    if (delta !== 0 && lineStart >= 2) {
+      const prevLineEnd = lineStart - 1;
+      const prevLineStart = raw.lastIndexOf('\n', prevLineEnd - 1) + 1;
+      const prevLine = raw.slice(prevLineStart, prevLineEnd);
+      if (/^\d+$/.test(prevLine)) {
+        const oldLen = Number(prevLine);
+        const newLen = oldLen + delta;
+        if (newLen > 0) {
+          patched =
+            patched.slice(0, prevLineStart) +
+            String(newLen) +
+            patched.slice(prevLineEnd);
+        }
+      }
+    }
+
+    return patched;
+  }
+
+  function isKnownModelId(val: unknown): val is string {
+    return (
+      typeof val === 'string' &&
+      val.length > 0 &&
+      (state.models.has(val) || MODEL_ID_HEX_RE.test(val))
     );
   }
 
   function guardHeader(val: string, url: string): string {
-    if (!config.guardEnabled || !config.lockedModelId || !config.lockedCategory) return val;
+    if (!config.guardEnabled || !config.lockedModelId) return val;
     try {
       const arr = JSON.parse(val) as unknown[];
-      if (Array.isArray(arr) && typeof arr[14] === 'string' && arr[4] && arr[4] !== config.lockedModelId) {
-        log('HEADER_REWRITTEN', { url, from: arr[4], to: config.lockedModelId }, true);
+      if (!Array.isArray(arr)) return val;
+
+      let changed = false;
+      const fromModel = arr[4];
+      const fromCat = arr[14];
+
+      if (isKnownModelId(arr[4]) && arr[4] !== config.lockedModelId) {
         arr[4] = config.lockedModelId;
-        if (config.lockedCategory) arr[14] = config.lockedCategory;
+        changed = true;
+      }
+
+      if (
+        config.lockedCategory !== null &&
+        arr[14] !== undefined &&
+        arr[14] !== null &&
+        arr[14] !== 0 &&
+        typeof arr[14] === typeof config.lockedCategory &&
+        arr[14] !== config.lockedCategory
+      ) {
+        arr[14] = config.lockedCategory;
+        changed = true;
+      }
+
+      if (changed) {
+        log(
+          'HEADER_REWRITTEN',
+          {
+            url,
+            fromModel,
+            toModel: arr[4],
+            fromCat,
+            toCat: arr[14],
+          },
+          true
+        );
         return JSON.stringify(arr);
       }
     } catch {
@@ -408,11 +554,16 @@ export function initDowngradeBlocker(config: SuiteConfig): void {
   }
 
   // Hook XHR
-  const origOpen = pageWin.XMLHttpRequest.prototype.open;
-  const origSetHeader = pageWin.XMLHttpRequest.prototype.setRequestHeader;
-  const origSend = pageWin.XMLHttpRequest.prototype.send;
+  const xhrProto = pageWin.XMLHttpRequest.prototype;
+  const origOpen = xhrProto.open;
+  const origSetHeader = xhrProto.setRequestHeader;
+  const origSend = xhrProto.send;
+  const origResponseTextDesc = Object.getOwnPropertyDescriptor(xhrProto, 'responseText');
+  const origResponseDesc = Object.getOwnPropertyDescriptor(xhrProto, 'response');
 
+  const sanitizedXhrCache = new WeakMap<XMLHttpRequest, string>();
   const pendingReads = new WeakMap<XMLHttpRequest, EventListener>();
+
   function releaseRead(xhr: XMLHttpRequest): void {
     const listener = pendingReads.get(xhr);
     if (listener) {
@@ -421,30 +572,72 @@ export function initDowngradeBlocker(config: SuiteConfig): void {
     }
   }
 
-  pageWin.XMLHttpRequest.prototype.open = function (
+  function getSanitizedXhrText(xhr: ExtendedXhr, nativeText: string): string {
+    const cached = sanitizedXhrCache.get(xhr);
+    if (cached !== undefined) return cached;
+    const patched = sanitizeVxUbXb(nativeText);
+    sanitizedXhrCache.set(xhr, patched);
+    return patched;
+  }
+
+  if (origResponseTextDesc?.get && origResponseTextDesc.configurable) {
+    const origGetText = origResponseTextDesc.get;
+    Object.defineProperty(xhrProto, 'responseText', {
+      configurable: true,
+      enumerable: origResponseTextDesc.enumerable ?? true,
+      get(this: ExtendedXhr) {
+        const text = origGetText.call(this);
+        if (!this.__gb_isVxUbXb || this.readyState !== 4 || typeof text !== 'string' || !text) {
+          return text;
+        }
+        return getSanitizedXhrText(this, text);
+      },
+    });
+  }
+
+  if (origResponseDesc?.get && origResponseDesc.configurable) {
+    const origGetResp = origResponseDesc.get;
+    Object.defineProperty(xhrProto, 'response', {
+      configurable: true,
+      enumerable: origResponseDesc.enumerable ?? true,
+      get(this: ExtendedXhr) {
+        const resp = origGetResp.call(this);
+        if (
+          !this.__gb_isVxUbXb ||
+          this.readyState !== 4 ||
+          (this.responseType !== '' && this.responseType !== 'text') ||
+          typeof resp !== 'string' ||
+          !resp
+        ) {
+          return resp;
+        }
+        return getSanitizedXhrText(this, resp);
+      },
+    });
+  }
+
+  xhrProto.open = function (
     this: ExtendedXhr,
     method: string,
     url: string | URL,
     ...rest: unknown[]
   ) {
     this.__gb_url = String(url || '');
+    this.__gb_isVxUbXb = false;
+    sanitizedXhrCache.delete(this);
     const result = (origOpen as Function).call(this, method, url, ...rest);
     releaseRead(this);
     return result;
   };
 
-  pageWin.XMLHttpRequest.prototype.setRequestHeader = function (
-    this: ExtendedXhr,
-    k: string,
-    v: string
-  ) {
+  xhrProto.setRequestHeader = function (this: ExtendedXhr, k: string, v: string) {
     if (String(k).toLowerCase() === 'x-goog-ext-525001261-jspb') {
       v = guardHeader(v, this.__gb_url || '');
     }
     return origSetHeader.call(this, k, v);
   };
 
-  pageWin.XMLHttpRequest.prototype.send = function (
+  xhrProto.send = function (
     this: ExtendedXhr,
     body?: Document | XMLHttpRequestBodyInit | null
   ) {
@@ -452,7 +645,7 @@ export function initDowngradeBlocker(config: SuiteConfig): void {
     if (
       config.guardEnabled &&
       config.lockedModelId &&
-      url.includes('rpcids=L5adhe') &&
+      isRpcUrl(url, 'L5adhe') &&
       typeof body === 'string'
     ) {
       const dec = decodeURIComponent(body);
@@ -464,21 +657,17 @@ export function initDowngradeBlocker(config: SuiteConfig): void {
       }
     }
 
-    const isOtAQ7b = url.includes('rpcids=otAQ7b');
-    const isVxUbXb = !isOtAQ7b && url.includes('rpcids=VxUbXb');
-    if (isOtAQ7b || isVxUbXb) {
+    const isOtAQ7b = isRpcUrl(url, 'otAQ7b');
+    const isVxUbXb = isRpcUrl(url, 'VxUbXb');
+    this.__gb_isVxUbXb = isVxUbXb;
+
+    if (isOtAQ7b) {
       const listener = () => {
         if (this.readyState !== 4) return;
         releaseRead(this);
         try {
           const text = this.responseText;
-          if (!text) return;
-          if (isOtAQ7b) {
-            learnOtAQ7b(text);
-          } else {
-            // Preserve native response getters so reused XHR instances never return stale bodies.
-            sanitizeVxUbXb(text, false);
-          }
+          if (text) learnOtAQ7b(text);
         } catch {
           // ignore binary/non-text XHR responses
         }
@@ -506,43 +695,72 @@ export function initDowngradeBlocker(config: SuiteConfig): void {
           : input instanceof URL
             ? input.href
             : input?.url || '';
-      const hdrs = init?.headers;
-      if (hdrs && config.guardEnabled && config.lockedModelId) {
-        let needsCheck = false;
-        if (hdrs instanceof Headers) {
-          needsCheck = hdrs.has(TARGET_HEADER);
-        } else if (Array.isArray(hdrs)) {
-          for (let i = 0; i < hdrs.length; i++) {
-            if (hdrs[i][0].toLowerCase() === TARGET_HEADER) {
-              needsCheck = true;
-              break;
+
+      if (config.guardEnabled && config.lockedModelId) {
+        const hdrs = init?.headers;
+        if (hdrs) {
+          let needsCheck = false;
+          if (hdrs instanceof Headers) {
+            needsCheck = hdrs.has(TARGET_HEADER);
+          } else if (Array.isArray(hdrs)) {
+            for (let i = 0; i < hdrs.length; i++) {
+              if (hdrs[i][0].toLowerCase() === TARGET_HEADER) {
+                needsCheck = true;
+                break;
+              }
+            }
+          } else {
+            for (const k in hdrs) {
+              if (k.toLowerCase() === TARGET_HEADER) {
+                needsCheck = true;
+                break;
+              }
             }
           }
-        } else {
-          for (const k in hdrs) {
-            if (k.toLowerCase() === TARGET_HEADER) {
-              needsCheck = true;
-              break;
+          if (needsCheck) {
+            const h = new Headers(hdrs);
+            const headerVal = h.get(TARGET_HEADER);
+            if (headerVal !== null) {
+              const nextVal = guardHeader(headerVal, url);
+              if (nextVal !== headerVal) {
+                h.set(TARGET_HEADER, nextVal);
+                init = { ...init, headers: h };
+              }
             }
           }
-        }
-        if (needsCheck) {
-          const h = new Headers(hdrs);
-          const headerVal = h.get(TARGET_HEADER);
+        } else if (input instanceof Request && input.headers.has(TARGET_HEADER)) {
+          const headerVal = input.headers.get(TARGET_HEADER);
           if (headerVal !== null) {
-            h.set(TARGET_HEADER, guardHeader(headerVal, url));
-            init = { ...init, headers: h };
+            const nextVal = guardHeader(headerVal, url);
+            if (nextVal !== headerVal) {
+              const h = new Headers(input.headers);
+              h.set(TARGET_HEADER, nextVal);
+              init = { ...init, headers: h };
+            }
           }
         }
       }
 
-      const isOtAQ7b = url.includes('rpcids=otAQ7b');
+      const isOtAQ7b = isRpcUrl(url, 'otAQ7b');
+      const isVxUbXb = isRpcUrl(url, 'VxUbXb');
       const promise = origFetch.call(this, input, init);
-      if (!isOtAQ7b) return promise;
+      if (!isOtAQ7b && !isVxUbXb) return promise;
 
       return promise.then(async (resp) => {
         const text = await resp.clone().text();
-        learnOtAQ7b(text);
+        if (isOtAQ7b) {
+          learnOtAQ7b(text);
+        }
+        if (isVxUbXb) {
+          const patched = sanitizeVxUbXb(text);
+          if (patched !== text) {
+            return new Response(patched, {
+              status: resp.status,
+              statusText: resp.statusText,
+              headers: resp.headers,
+            });
+          }
+        }
         return resp;
       });
     };
@@ -554,6 +772,7 @@ export function initDowngradeBlocker(config: SuiteConfig): void {
       enabled: config.guardEnabled,
       blockReason5: config.blockReason5,
       lockedModelId: config.lockedModelId,
+      lockedCategory: config.lockedCategory,
       lockedTitle: config.lockedModelId
         ? state.models.get(config.lockedModelId)?.title || null
         : null,
@@ -572,12 +791,36 @@ export function initDowngradeBlocker(config: SuiteConfig): void {
       log('SET_BLOCK_REASON_5', { blockReason5: config.blockReason5 });
     },
     exportLogs: () => {
-      const out = JSON.stringify(
-        { status: pageWin.__GEMINI_BLOCKER__?.status(), logs: state.logs },
-        null,
-        2
-      );
-      console.log(out);
+      const status = pageWin.__GEMINI_BLOCKER__?.status();
+      const payload = { status, logs: state.logs };
+      const out = JSON.stringify(payload, null, 2);
+
+      // 自动下载完整 JSON，避免 DevTools 控制台截断长日志
+      try {
+        const blob = new Blob([out], { type: 'application/json;charset=utf-8' });
+        const blobUrl = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        const ts = new Date().toISOString().replace(/[:.]/g, '-');
+        a.href = blobUrl;
+        a.download = `gemini-blocker-logs-${ts}.json`;
+        (document.body || document.documentElement).appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(blobUrl), 1000);
+      } catch {
+        // ignore download error in restricted environments
+      }
+
+      try {
+        navigator.clipboard?.writeText(out).catch(() => {});
+      } catch {
+        // ignore clipboard error
+      }
+
+      console.log('[GeminiBlocker] 完整日志已触发 .json 下载（并尝试复制到剪贴板），摘要如下：', {
+        status,
+        tail: state.logs.slice(-20),
+      });
       return out;
     },
   };

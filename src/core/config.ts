@@ -11,7 +11,7 @@ export interface SuiteConfig {
   uploadShortcutEnabled: boolean;
   forceEditEnabled: boolean;
   lockedModelId: string | null;
-  lockedCategory: string | null;
+  lockedCategory: string | number | null;
 }
 
 export const STORAGE_KEYS = {
@@ -32,7 +32,7 @@ export function loadConfig(): SuiteConfig {
     uploadShortcutEnabled: GM_getValue<boolean>(STORAGE_KEYS.uploadShortcutEnabled, true),
     forceEditEnabled: GM_getValue<boolean>(STORAGE_KEYS.forceEditEnabled, true),
     lockedModelId: GM_getValue<string | null>(STORAGE_KEYS.lockedModelId, null),
-    lockedCategory: GM_getValue<string | null>(STORAGE_KEYS.lockedCategory, null),
+    lockedCategory: GM_getValue<string | number | null>(STORAGE_KEYS.lockedCategory, null),
   };
 }
 
