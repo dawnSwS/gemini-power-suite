@@ -40,6 +40,8 @@ type ExtendedXhr = XMLHttpRequest & {
 };
 
 const ARROW_CALL_RE = /\.[a-zA-Z0-9_$]+\(\(\)=>/;
+const LVE_QUOTA_RE =
+  /\.some\([a-zA-Z0-9_$]+=>\{if\([^)]+\([a-zA-Z0-9_$]+\.[a-zA-Z0-9_$]+\(\)\)!==[a-zA-Z0-9_$]+\)return!1;if\(![a-zA-Z0-9_$]+\)return!0;[\s\S]{0,80}\.call\(/;
 const MODEL_ID_HEX_RE = /^[0-9a-f]{16}$/i;
 const NEON_NAME_RE = /neon/i;
 const RPC_IDS_RE = /[?&]rpcids=([^&]+)/;
@@ -305,11 +307,7 @@ export function initDowngradeBlocker(config: SuiteConfig): void {
   const FINGERPRINTS: FingerprintRule[] = [
     {
       role: 'Lve_IsQuotaDisabled',
-      match: (s) =>
-        s.length < 240 &&
-        s.includes('.some(') &&
-        s.includes('.qP())!==') &&
-        s.includes('.nea'),
+      match: (s) => s.length < 260 && LVE_QUOTA_RE.test(s),
       wrap: (orig, sym) =>
         function (this: unknown, ...args: unknown[]) {
           const result = orig.apply(this, args);
@@ -633,11 +631,12 @@ export function initDowngradeBlocker(config: SuiteConfig): void {
 
     if (!isMismatch) return;
 
-    // 仅针对近期完成的对话触发异常提示与自动快照，避免打开旧历史会话误报
-    const nowSec = Math.floor(Date.now() / 1000);
+    // 仅针对本页发送后的最新回复触发异常提示与自动快照，避免刷新/打开历史会话误报
+    const sendEpochSec = Math.floor(state.lastSendTs / 1000);
     const isRecentTurn =
-      (obs.turnEpochSec !== null && Math.abs(nowSec - obs.turnEpochSec) <= 180) ||
-      Date.now() - state.lastSendTs <= 180_000;
+      state.lastSendTs > 0 &&
+      Date.now() - state.lastSendTs <= 180_000 &&
+      (obs.turnEpochSec === null || obs.turnEpochSec >= sendEpochSec - 10);
 
     if (!isRecentTurn || state.alertedResponseIds.has(obs.responseId)) {
       return;
