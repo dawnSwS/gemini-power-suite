@@ -5,6 +5,7 @@ import { initUploadShortcut } from './modules/upload-shortcut';
 import { initAutoAllow } from './modules/auto-allow';
 import { initDowngradeBlocker } from './modules/downgrade-blocker';
 import { initForceEdit } from './modules/force-edit';
+import { loadMismatchSnapshots } from './modules/downgrade-blocker/mismatch-monitor';
 
 function bootstrap(): void {
   if (!isTopFrame()) return;
@@ -73,6 +74,11 @@ function bootstrap(): void {
 
   registerMenu('打印防降级状态与日志', () => {
     pageWin.__GEMINI_BLOCKER__?.exportLogs();
+  });
+
+  const savedMismatchCount = loadMismatchSnapshots().length;
+  registerMenu(`导出模型异常诊断快照（已保存 ${savedMismatchCount} 条）`, () => {
+    pageWin.__GEMINI_BLOCKER__?.exportSnapshots();
   });
 
   pageWin.__GEMINI_POWER_SUITE__ = {

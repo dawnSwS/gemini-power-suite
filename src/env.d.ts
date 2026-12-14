@@ -12,6 +12,8 @@ export interface GeminiWindow extends Window {
     setBlockReason5: (v: boolean) => void;
     setForceNeonOnSend: (v: boolean) => void;
     exportLogs: () => string;
+    exportSnapshots: () => string;
+    clearSnapshots: () => void;
   };
   __GEMINI_POWER_SUITE__?: {
     version: string;

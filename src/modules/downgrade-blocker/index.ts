@@ -6,6 +6,17 @@ import {
   rewriteProcessSessionBody,
   rewriteProcessSessionUrlHeaders,
 } from './proto-patcher';
+import {
+  clearMismatchSnapshots,
+  downloadJsonFile,
+  extractLatestTurnModel,
+  loadMismatchSnapshots,
+  saveMismatchSnapshot,
+  showMismatchToast,
+  type ForensicSnapshot,
+  type RpcTraceEntry,
+  type TurnModelObservation,
+} from './mismatch-monitor';
 
 interface ModelInfo {
   id: string;
@@ -17,20 +28,38 @@ interface BlockerLogEntry {
   ts: string;
   type: string;
   detail: unknown;
+  stack?: string[];
 }
 
 type HookedFn = Function & { __gb_hooked?: boolean };
 type ExtendedXhr = XMLHttpRequest & {
   __gb_url?: string;
+  __gb_method?: string;
+  __gb_modelHint?: string | null;
   __gb_isVxUbXb?: boolean;
 };
 
 const ARROW_CALL_RE = /\.[a-zA-Z0-9_$]+\(\(\)=>/;
 const MODEL_ID_HEX_RE = /^[0-9a-f]{16}$/i;
 const NEON_NAME_RE = /neon/i;
+const RPC_IDS_RE = /[?&]rpcids=([^&]+)/;
 const VXUBXB_ENTRY_RE = /\["wrb\.fr","VxUbXb",".*?",null,null,null,"generic"\]/;
 const VXUBXB_CLEAN_ENTRY =
   '["wrb.fr","VxUbXb","[null,null,null,0,null,null,0,false,false]",null,null,null,"generic"]';
+
+function captureStack(): string[] | undefined {
+  try {
+    const raw = new Error().stack;
+    if (!raw) return undefined;
+    return raw
+      .split('\n')
+      .slice(3, 15)
+      .map((line) => line.trim())
+      .filter(Boolean);
+  } catch {
+    return undefined;
+  }
+}
 
 export function initDowngradeBlocker(config: SuiteConfig): void {
   const state = {
@@ -46,13 +75,58 @@ export function initDowngradeBlocker(config: SuiteConfig): void {
       uaProp: 'Ua',
     },
     logs: [] as BlockerLogEntry[],
+    recentRpcs: [] as RpcTraceEntry[],
+    lastSendTs: 0,
+    lastObservedTurn: null as TurnModelObservation | null,
+    observedResponseIds: new Set<string>(),
+    alertedResponseIds: new Set<string>(),
   };
 
   function log(type: string, detail: unknown, trace = false): void {
-    state.logs.push({ ts: new Date().toISOString(), type, detail });
+    const entry: BlockerLogEntry = {
+      ts: new Date().toISOString(),
+      type,
+      detail,
+    };
+    if (trace) {
+      const stack = captureStack();
+      if (stack && stack.length > 0) entry.stack = stack;
+    }
+    state.logs.push(entry);
     if (state.logs.length > 300) state.logs.shift();
     __DEBUG__ && console.log(`[GeminiBlocker][${type}]`, detail);
     if (__DEBUG__ && trace) console.trace(`[GeminiBlocker][TRACE][${type}]`);
+  }
+
+  function recordRpc(
+    transport: 'xhr' | 'fetch',
+    method: string,
+    url: string,
+    modelHint?: string | null
+  ): void {
+    const rpcMatch = RPC_IDS_RE.exec(url);
+    const rpcids = rpcMatch ? decodeURIComponent(rpcMatch[1]) : null;
+    const isTracked =
+      rpcids !== null || isProcessSessionUrl(url) || isStreamGenerateUrl(url);
+    if (!isTracked) return;
+
+    let endpoint = url;
+    try {
+      const parsed = new URL(url, location.origin);
+      endpoint = parsed.pathname;
+    } catch {
+      endpoint = url.split('?')[0];
+    }
+
+    state.recentRpcs.push({
+      ts: new Date().toISOString(),
+      transport,
+      method: method.toUpperCase(),
+      endpoint,
+      rpcids,
+      modelHint: modelHint ?? null,
+    });
+    if (state.recentRpcs.length > 50) state.recentRpcs.shift();
   }
 
   function isBlockedReason(reason: number | undefined, inQoa: number): boolean {
@@ -192,14 +266,18 @@ export function initDowngradeBlocker(config: SuiteConfig): void {
         }
 
         if (newModeId && newModeId !== curId) {
-          log('ALLOWED_WL_SWITCH', {
-            sym: symLabel,
-            reason,
-            inQoa,
-            from: curId,
-            to: newModeId,
-            toTitle: state.models.get(newModeId)?.title,
-          });
+          log(
+            'ALLOWED_WL_SWITCH',
+            {
+              sym: symLabel,
+              reason,
+              inQoa,
+              from: curId,
+              to: newModeId,
+              toTitle: state.models.get(newModeId)?.title,
+            },
+            true
+          );
         }
 
         return orig.call(this, newModeId);
@@ -416,7 +494,7 @@ export function initDowngradeBlocker(config: SuiteConfig): void {
     unsubscribeExport();
   }
 
-  // ========== 协议层解析与发送对话强制 NEON Hook ==========
+  // ========== 协议层解析、发送对话强制 NEON 与响应卡片模型检测 ==========
   function isRpcUrl(url: string, rpcId: string): boolean {
     return url.includes('rpcids=') && url.includes(rpcId);
   }
@@ -500,6 +578,97 @@ export function initDowngradeBlocker(config: SuiteConfig): void {
       }
     }
     log('MODELS_LEARNED', Array.from(state.models.values()));
+  }
+
+  function buildStatusSnapshot(): Record<string, unknown> {
+    return {
+      enabled: config.guardEnabled,
+      blockReason5: config.blockReason5,
+      forceNeonOnSend: config.forceNeonOnSend,
+      neonModelId: config.neonModelId,
+      neonCategory: config.neonCategory,
+      lockedModelId: config.lockedModelId,
+      lockedCategory: config.lockedCategory,
+      lockedTitle: config.lockedModelId
+        ? state.models.get(config.lockedModelId)?.title || null
+        : null,
+      lastObservedTurn: state.lastObservedTurn,
+      savedMismatchCount: loadMismatchSnapshots().length,
+      detectedProps: { ...state.props },
+      hookedSymbols: Object.fromEntries(state.hooked),
+      logCount: state.logs.length,
+    };
+  }
+
+  function inspectHNvQHb(raw: string): void {
+    const data = extractBatch(raw, 'hNvQHb');
+    const obs = extractLatestTurnModel(data);
+    if (!obs) return;
+
+    state.lastObservedTurn = obs;
+    if (!state.observedResponseIds.has(obs.responseId)) {
+      state.observedResponseIds.add(obs.responseId);
+      log('TURN_MODEL_OBSERVED', obs);
+    }
+
+    const expectedModelId = config.forceNeonOnSend
+      ? config.neonModelId
+      : config.guardEnabled
+        ? config.lockedModelId
+        : null;
+    if (!expectedModelId) return;
+
+    const expectedCategory = config.forceNeonOnSend
+      ? config.neonCategory
+      : config.lockedCategory;
+    const expectedTitle =
+      state.models.get(expectedModelId)?.title ||
+      (config.forceNeonOnSend ? 'NEON' : expectedModelId);
+
+    const isMismatch =
+      (obs.actualModelId !== null && obs.actualModelId !== expectedModelId) ||
+      (obs.actualModelId === null &&
+        config.forceNeonOnSend &&
+        !NEON_NAME_RE.test(obs.actualModelTitle || obs.actualModelSlug || ''));
+
+    if (!isMismatch) return;
+
+    // 仅针对近期完成的对话触发异常提示与自动快照，避免打开旧历史会话误报
+    const nowSec = Math.floor(Date.now() / 1000);
+    const isRecentTurn =
+      (obs.turnEpochSec !== null && Math.abs(nowSec - obs.turnEpochSec) <= 180) ||
+      Date.now() - state.lastSendTs <= 180_000;
+
+    if (!isRecentTurn || state.alertedResponseIds.has(obs.responseId)) {
+      return;
+    }
+
+    state.alertedResponseIds.add(obs.responseId);
+    const expected = {
+      modelId: expectedModelId,
+      category: expectedCategory,
+      title: expectedTitle,
+      forceNeonOnSend: config.forceNeonOnSend,
+      guardEnabled: config.guardEnabled,
+    };
+
+    log('TURN_MODEL_MISMATCH', { turn: obs, expected }, true);
+
+    const snapshot: ForensicSnapshot = {
+      ts: new Date().toISOString(),
+      trigger: 'TURN_MODEL_MISMATCH',
+      pageUrl: location.href,
+      turn: obs,
+      expected,
+      status: buildStatusSnapshot(),
+      recentRpcs: [...state.recentRpcs],
+      recentLogs: state.logs.slice(-120),
+    };
+
+    const allSaved = saveMismatchSnapshot(snapshot);
+    showMismatchToast(snapshot, allSaved.length, () => {
+      downloadJsonFile(snapshot, 'gemini-model-mismatch');
+    });
   }
 
   function sanitizeVxUbXb(raw: string, modify = config.guardEnabled): string {
@@ -610,6 +779,15 @@ export function initDowngradeBlocker(config: SuiteConfig): void {
       // ignore invalid JSON header
     }
     return val;
+  }
+
+  function extractModelFromJspbHeader(val: string): string | null {
+    try {
+      const arr = JSON.parse(val) as unknown[];
+      return Array.isArray(arr) && typeof arr[4] === 'string' ? arr[4] : null;
+    } catch {
+      return null;
+    }
   }
 
   function guardBinHeader(val: string, url: string): string {
@@ -768,6 +946,8 @@ export function initDowngradeBlocker(config: SuiteConfig): void {
     }
 
     this.__gb_url = urlStr;
+    this.__gb_method = String(method || 'GET');
+    this.__gb_modelHint = null;
     this.__gb_isVxUbXb = false;
     sanitizedXhrCache.delete(this);
     const result = (origOpen as Function).call(this, method, url, ...rest);
@@ -779,6 +959,7 @@ export function initDowngradeBlocker(config: SuiteConfig): void {
     const lower = String(k).toLowerCase();
     if (lower === 'x-goog-ext-525001261-jspb') {
       v = guardHeader(v, this.__gb_url || '');
+      this.__gb_modelHint = extractModelFromJspbHeader(v);
     } else if (lower === 'x-goog-ext-525001261-bin') {
       v = guardBinHeader(v, this.__gb_url || '');
     }
@@ -790,11 +971,18 @@ export function initDowngradeBlocker(config: SuiteConfig): void {
     body?: Document | XMLHttpRequestBodyInit | null
   ) {
     const url = this.__gb_url || '';
+    const method = this.__gb_method || 'POST';
+
+    if (isProcessSessionUrl(url) || isStreamGenerateUrl(url)) {
+      state.lastSendTs = Date.now();
+    }
 
     const sessionRes = guardProcessSessionBody(body, url);
     if (sessionRes.changed) {
       body = sessionRes.body as XMLHttpRequestBodyInit;
     }
+
+    recordRpc('xhr', method, url, this.__gb_modelHint);
 
     if (
       config.guardEnabled &&
@@ -813,15 +1001,18 @@ export function initDowngradeBlocker(config: SuiteConfig): void {
 
     const isOtAQ7b = isRpcUrl(url, 'otAQ7b');
     const isVxUbXb = isRpcUrl(url, 'VxUbXb');
+    const isHNvQHb = isRpcUrl(url, 'hNvQHb');
     this.__gb_isVxUbXb = isVxUbXb;
 
-    if (isOtAQ7b) {
+    if (isOtAQ7b || isHNvQHb) {
       const listener = () => {
         if (this.readyState !== 4) return;
         releaseRead(this);
         try {
           const text = this.responseText;
-          if (text) learnOtAQ7b(text);
+          if (!text) return;
+          if (isOtAQ7b) learnOtAQ7b(text);
+          if (isHNvQHb) inspectHNvQHb(text);
         } catch {
           // ignore binary/non-text XHR responses
         }
@@ -858,11 +1049,16 @@ export function initDowngradeBlocker(config: SuiteConfig): void {
       return false;
     };
 
-    const rewriteHeadersObj = (h: Headers, url: string): boolean => {
+    const rewriteHeadersObj = (
+      h: Headers,
+      url: string
+    ): { modified: boolean; modelHint: string | null } => {
       let modified = false;
+      let modelHint: string | null = null;
       const jspbVal = h.get(TARGET_JSPB_HEADER);
       if (jspbVal !== null) {
         const nextJspb = guardHeader(jspbVal, url);
+        modelHint = extractModelFromJspbHeader(nextJspb);
         if (nextJspb !== jspbVal) {
           h.set(TARGET_JSPB_HEADER, nextJspb);
           modified = true;
@@ -876,7 +1072,7 @@ export function initDowngradeBlocker(config: SuiteConfig): void {
           modified = true;
         }
       }
-      return modified;
+      return { modified, modelHint };
     };
 
     pageWin.fetch = function (
@@ -890,6 +1086,12 @@ export function initDowngradeBlocker(config: SuiteConfig): void {
           : input instanceof URL
             ? input.href
             : input?.url || '';
+      const method =
+        init?.method || (input instanceof Request ? input.method : 'GET');
+
+      if (isProcessSessionUrl(url) || isStreamGenerateUrl(url)) {
+        state.lastSendTs = Date.now();
+      }
 
       const urlRewritten = guardProcessSessionUrl(url);
       if (urlRewritten.changed) {
@@ -910,6 +1112,7 @@ export function initDowngradeBlocker(config: SuiteConfig): void {
         }
       }
 
+      let modelHint: string | null = null;
       const shouldCheckHeaders =
         (config.guardEnabled && Boolean(config.lockedModelId)) ||
         (config.forceNeonOnSend && (isProcessSessionUrl(url) || isStreamGenerateUrl(url)));
@@ -919,7 +1122,9 @@ export function initDowngradeBlocker(config: SuiteConfig): void {
         if (hdrs) {
           if (hasTargetHeader(hdrs)) {
             const h = new Headers(hdrs);
-            if (rewriteHeadersObj(h, url)) {
+            const res = rewriteHeadersObj(h, url);
+            modelHint = res.modelHint;
+            if (res.modified) {
               init = { ...init, headers: h };
             }
           }
@@ -928,21 +1133,29 @@ export function initDowngradeBlocker(config: SuiteConfig): void {
           (input.headers.has(TARGET_JSPB_HEADER) || input.headers.has(TARGET_BIN_HEADER))
         ) {
           const h = new Headers(input.headers);
-          if (rewriteHeadersObj(h, url)) {
+          const res = rewriteHeadersObj(h, url);
+          modelHint = res.modelHint;
+          if (res.modified) {
             init = { ...init, headers: h };
           }
         }
       }
 
+      recordRpc('fetch', method, url, modelHint);
+
       const isOtAQ7b = isRpcUrl(url, 'otAQ7b');
       const isVxUbXb = isRpcUrl(url, 'VxUbXb');
+      const isHNvQHb = isRpcUrl(url, 'hNvQHb');
       const promise = origFetch.call(this, input, init);
-      if (!isOtAQ7b && !isVxUbXb) return promise;
+      if (!isOtAQ7b && !isVxUbXb && !isHNvQHb) return promise;
 
       return promise.then(async (resp) => {
         const text = await resp.clone().text();
         if (isOtAQ7b) {
           learnOtAQ7b(text);
+        }
+        if (isHNvQHb) {
+          inspectHNvQHb(text);
         }
         if (isVxUbXb) {
           const patched = sanitizeVxUbXb(text);
@@ -961,21 +1174,7 @@ export function initDowngradeBlocker(config: SuiteConfig): void {
 
   // 暴露调试控制句柄
   pageWin.__GEMINI_BLOCKER__ = {
-    status: () => ({
-      enabled: config.guardEnabled,
-      blockReason5: config.blockReason5,
-      forceNeonOnSend: config.forceNeonOnSend,
-      neonModelId: config.neonModelId,
-      neonCategory: config.neonCategory,
-      lockedModelId: config.lockedModelId,
-      lockedCategory: config.lockedCategory,
-      lockedTitle: config.lockedModelId
-        ? state.models.get(config.lockedModelId)?.title || null
-        : null,
-      detectedProps: { ...state.props },
-      hookedSymbols: Object.fromEntries(state.hooked),
-      logCount: state.logs.length,
-    }),
+    status: () => buildStatusSnapshot(),
     toggle: () => {
       config.guardEnabled = !config.guardEnabled;
       saveConfigValue('guardEnabled', config.guardEnabled);
@@ -992,37 +1191,36 @@ export function initDowngradeBlocker(config: SuiteConfig): void {
       log('SET_FORCE_NEON_ON_SEND', { forceNeonOnSend: config.forceNeonOnSend });
     },
     exportLogs: () => {
-      const status = pageWin.__GEMINI_BLOCKER__?.status();
-      const payload = { status, logs: state.logs };
-      const out = JSON.stringify(payload, null, 2);
-
-      // 自动下载完整 JSON，避免 DevTools 控制台截断长日志
-      try {
-        const blob = new Blob([out], { type: 'application/json;charset=utf-8' });
-        const blobUrl = URL.createObjectURL(blob);
-        const a = document.createElement('a');
-        const ts = new Date().toISOString().replace(/[:.]/g, '-');
-        a.href = blobUrl;
-        a.download = `gemini-blocker-logs-${ts}.json`;
-        (document.body || document.documentElement).appendChild(a);
-        a.click();
-        a.remove();
-        setTimeout(() => URL.revokeObjectURL(blobUrl), 1000);
-      } catch {
-        // ignore download error in restricted environments
-      }
-
-      try {
-        navigator.clipboard?.writeText(out).catch(() => {});
-      } catch {
-        // ignore clipboard error
-      }
-
+      const status = buildStatusSnapshot();
+      const payload = {
+        status,
+        recentRpcs: state.recentRpcs,
+        mismatchSnapshots: loadMismatchSnapshots(),
+        logs: state.logs,
+      };
+      const out = downloadJsonFile(payload, 'gemini-blocker-logs');
       console.log('[GeminiBlocker] 完整日志已触发 .json 下载（并尝试复制到剪贴板），摘要如下：', {
         status,
         tail: state.logs.slice(-20),
       });
       return out;
+    },
+    exportSnapshots: () => {
+      const snapshots = loadMismatchSnapshots();
+      const payload = {
+        exportedAt: new Date().toISOString(),
+        count: snapshots.length,
+        snapshots,
+      };
+      const out = downloadJsonFile(payload, 'gemini-mismatch-snapshots');
+      console.log(
+        `[GeminiBlocker] 已导出 ${snapshots.length} 条模型异常诊断快照（触发 .json 下载并尝试复制）。`
+      );
+      return out;
+    },
+    clearSnapshots: () => {
+      clearMismatchSnapshots();
+      log('MISMATCH_SNAPSHOTS_CLEARED', {});
     },
   };
 }
