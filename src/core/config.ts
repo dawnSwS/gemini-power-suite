@@ -6,6 +6,7 @@ import {
 
 export const DEFAULT_NEON_MODEL_ID = 'e6fa609c3fa255c0';
 export const DEFAULT_NEON_CATEGORY = 3;
+export const DEFAULT_AUTO_REFRESH_MINUTES = 120;
 
 export interface SuiteConfig {
   autoAllowEnabled: boolean;
@@ -14,6 +15,8 @@ export interface SuiteConfig {
   forceNeonOnSend: boolean;
   neonModelId: string;
   neonCategory: number;
+  autoRefreshEnabled: boolean;
+  autoRefreshIntervalMinutes: number;
   uploadShortcutEnabled: boolean;
   forceEditEnabled: boolean;
   lockedModelId: string | null;
@@ -27,6 +30,8 @@ export const STORAGE_KEYS = {
   forceNeonOnSend: 'force_neon_on_send',
   neonModelId: 'neon_model_id',
   neonCategory: 'neon_category',
+  autoRefreshEnabled: 'auto_refresh_enabled',
+  autoRefreshIntervalMinutes: 'auto_refresh_interval_minutes',
   uploadShortcutEnabled: 'upload_shortcut_enabled',
   forceEditEnabled: 'force_edit_enabled',
   lockedModelId: 'locked_model_id',
@@ -36,6 +41,10 @@ export const STORAGE_KEYS = {
 export function loadConfig(): SuiteConfig {
   const savedNeonId = GM_getValue<string>(STORAGE_KEYS.neonModelId, DEFAULT_NEON_MODEL_ID);
   const savedNeonCat = GM_getValue<number>(STORAGE_KEYS.neonCategory, DEFAULT_NEON_CATEGORY);
+  const savedRefreshMin = GM_getValue<number>(
+    STORAGE_KEYS.autoRefreshIntervalMinutes,
+    DEFAULT_AUTO_REFRESH_MINUTES
+  );
   return {
     autoAllowEnabled: GM_getValue<boolean>(STORAGE_KEYS.autoAllowEnabled, true),
     guardEnabled: GM_getValue<boolean>(STORAGE_KEYS.guardEnabled, true),
@@ -49,6 +58,14 @@ export function loadConfig(): SuiteConfig {
       typeof savedNeonCat === 'number' && Number.isFinite(savedNeonCat)
         ? savedNeonCat
         : DEFAULT_NEON_CATEGORY,
+    autoRefreshEnabled: GM_getValue<boolean>(STORAGE_KEYS.autoRefreshEnabled, true),
+    autoRefreshIntervalMinutes:
+      typeof savedRefreshMin === 'number' &&
+      Number.isFinite(savedRefreshMin) &&
+      savedRefreshMin >= 5 &&
+      savedRefreshMin <= 1440
+        ? Math.round(savedRefreshMin)
+        : DEFAULT_AUTO_REFRESH_MINUTES,
     uploadShortcutEnabled: GM_getValue<boolean>(STORAGE_KEYS.uploadShortcutEnabled, true),
     forceEditEnabled: GM_getValue<boolean>(STORAGE_KEYS.forceEditEnabled, true),
     lockedModelId: GM_getValue<string | null>(STORAGE_KEYS.lockedModelId, null),

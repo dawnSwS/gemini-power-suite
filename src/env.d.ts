@@ -19,6 +19,11 @@ export interface GeminiWindow extends Window {
     version: string;
     modules: Record<string, boolean>;
     blocker?: GeminiWindow['__GEMINI_BLOCKER__'];
+    autoRefresh?: {
+      status: () => Record<string, unknown>;
+      postpone: (minutes?: number) => void;
+      triggerNow: () => void;
+    };
   };
 }
 

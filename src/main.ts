@@ -5,6 +5,7 @@ import { initUploadShortcut } from './modules/upload-shortcut';
 import { initAutoAllow } from './modules/auto-allow';
 import { initDowngradeBlocker } from './modules/downgrade-blocker';
 import { initForceEdit } from './modules/force-edit';
+import { initAutoRefresh, promptAutoRefreshInterval } from './modules/auto-refresh';
 import { loadMismatchSnapshots } from './modules/downgrade-blocker/mismatch-monitor';
 
 function bootstrap(): void {
@@ -17,8 +18,9 @@ function bootstrap(): void {
   initAutoAllow(config);
   initDowngradeBlocker(config);
 
-  // 2. DOM 就绪后挂载历史消息编辑与附件增强 UI
+  // 2. DOM 就绪后挂载历史消息编辑与附件增强 UI，并启动定时刷新守护
   initForceEdit(config.forceEditEnabled);
+  const autoRefreshHandle = initAutoRefresh(config);
 
   // 3. 注册统一油猴菜单开关
   registerMenu(
@@ -55,6 +57,22 @@ function bootstrap(): void {
   );
 
   registerMenu(
+    `定时自动刷新（每 ${config.autoRefreshIntervalMinutes} 分钟）：${config.autoRefreshEnabled ? '✅ 已开启' : '⏸️ 已关闭'}（点击切换）`,
+    () => {
+      config.autoRefreshEnabled = !config.autoRefreshEnabled;
+      saveConfigValue('autoRefreshEnabled', config.autoRefreshEnabled);
+      location.reload();
+    }
+  );
+
+  registerMenu(
+    `设置定时刷新间隔（当前 ${config.autoRefreshIntervalMinutes} 分钟）`,
+    () => {
+      promptAutoRefreshInterval(config);
+    }
+  );
+
+  registerMenu(
     `上传文件快捷键 (Ctrl/⌘+U)：${config.uploadShortcutEnabled ? '✅ 已开启' : '⏸️ 已关闭'}`,
     () => {
       config.uploadShortcutEnabled = !config.uploadShortcutEnabled;
@@ -87,10 +105,12 @@ function bootstrap(): void {
       autoAllow: config.autoAllowEnabled,
       downgradeBlocker: config.guardEnabled,
       forceNeonOnSend: config.forceNeonOnSend,
+      autoRefresh: config.autoRefreshEnabled,
       uploadShortcut: config.uploadShortcutEnabled,
       forceEdit: config.forceEditEnabled,
     },
     blocker: pageWin.__GEMINI_BLOCKER__,
+    autoRefresh: autoRefreshHandle,
   };
 }
 
