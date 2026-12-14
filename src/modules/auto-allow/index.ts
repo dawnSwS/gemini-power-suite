@@ -38,6 +38,13 @@ interface RawConfirmationResult {
   [key: string]: unknown;
 }
 
+interface WatchedCard {
+  inst: Record<string, unknown>;
+  meta: ConfirmationCardMeta;
+  hostEl?: Element;
+  recheck: () => void;
+}
+
 const TARGET_SELECTOR_LIST = [
   'remy-confirmation-card',
   'remy-confirmation-card-v2',
@@ -119,7 +126,40 @@ export function initAutoAllow(config: SuiteConfig): void {
   const attemptCounts = new WeakMap<object, number>();
   const inFlightKeys = new Set<string>();
   const processedKeys = new Set<string>();
+  const pendingCards = new Map<object, WatchedCard>();
+  let watchdogTimer: ReturnType<typeof setInterval> | null = null;
   let unsubscribeExport: (() => void) | null = null;
+
+  function stopWatchdogIfIdle(): void {
+    if (pendingCards.size === 0 && watchdogTimer !== null) {
+      clearInterval(watchdogTimer);
+      watchdogTimer = null;
+    }
+  }
+
+  function registerPendingCard(card: WatchedCard): void {
+    pendingCards.set(card.inst, card);
+    if (watchdogTimer !== null) return;
+    watchdogTimer = setInterval(() => {
+      if (!config.autoAllowEnabled || pendingCards.size === 0) {
+        stopWatchdogIfIdle();
+        return;
+      }
+      for (const [inst, entry] of pendingCards) {
+        if (isInstanceDetached(inst, entry.meta, entry.hostEl)) {
+          pendingCards.delete(inst);
+          continue;
+        }
+        entry.recheck();
+      }
+      stopWatchdogIfIdle();
+    }, 1500);
+  }
+
+  function unregisterPendingCard(inst: object): void {
+    pendingCards.delete(inst);
+    stopWatchdogIfIdle();
+  }
 
   function findConfirmMethodKey(Ctor: Function): string | null {
     const proto = Ctor.prototype as Record<string, unknown> | undefined;
@@ -344,26 +384,37 @@ export function initAutoAllow(config: SuiteConfig): void {
 
     const resultKey = getInputPropName(meta.cmpDef, 'remyConfirmationCardResult');
     const startTime = Date.now();
-    const maxWaitMs = 8000;
-    const isLastTurnGraceMs = 1500;
-    const historicalDisabledGraceMs = 1500;
+    const maxWaitMs = 45_000;
+    const isLastTurnGraceMs = 5_000;
+    const historicalDisabledGraceMs = 4_000;
     let actionsFirstSeenAt = 0;
     let disabledFirstSeenAt = 0;
     let retryDelayMs = 80;
+    let pendingTimer: ReturnType<typeof setTimeout> | null = null;
 
     function scheduleRetry(minDelayMs = 0): boolean {
       if (Date.now() - startTime < maxWaitMs) {
+        if (pendingTimer !== null) return true;
         const delay = Math.max(minDelayMs, retryDelayMs);
-        retryDelayMs = Math.min(Math.round(retryDelayMs * 1.8), 800);
-        setTimeout(checkAndTrigger, delay);
+        retryDelayMs = Math.min(Math.round(retryDelayMs * 1.6), 1000);
+        pendingTimer = setTimeout(() => {
+          pendingTimer = null;
+          checkAndTrigger();
+        }, delay);
         return true;
       }
       return false;
     }
 
     function checkAndTrigger(): void {
-      if (!config.autoAllowEnabled) return;
-      if (hostEl && !hostEl.isConnected) return;
+      if (!config.autoAllowEnabled) {
+        unregisterPendingCard(inst);
+        return;
+      }
+      if (hostEl && !hostEl.isConnected) {
+        unregisterPendingCard(inst);
+        return;
+      }
 
       const actions = readSignalOrValue<ActionItem[]>(inst, 'groupedPrimaryActions');
       const isLastTurn = Boolean(readSignalOrValue<boolean>(inst, 'isLastTurn'));
@@ -383,6 +434,7 @@ export function initAutoAllow(config: SuiteConfig): void {
 
       if (AUTO_ALLOW_OPTIONS.skipAgentAuth && rawResult?.requiresAgentAuthentication) {
         __DEBUG__ && logger.warn('检测到需要账号/密码授权的操作卡片，按安全策略跳过自动允许。');
+        unregisterPendingCard(inst);
         return;
       }
 
@@ -396,6 +448,7 @@ export function initAutoAllow(config: SuiteConfig): void {
           return;
         }
         __DEBUG__ && logger.log(`跳过历史轮次卡片 (${meta.selector})`);
+        unregisterPendingCard(inst);
         return;
       }
 
@@ -413,19 +466,30 @@ export function initAutoAllow(config: SuiteConfig): void {
           return;
         }
         __DEBUG__ && logger.log('未找到符合条件的确认按钮动作：', actions);
+        unregisterPendingCard(inst);
         return;
       }
 
+      // 页面刷新后，Bobbin/子代理卡片的远程连接信号（this.Ck）初始为 false，会导致 yLa() 短暂返回 true（禁用态）。
+      // 此类活跃卡片挂载在守护表上，持续等待直到连接就绪按钮解锁，不再在 1.5s/8s 后永久放弃。
       if (isActionDisabledOnInstance(inst, meta, targetAction)) {
         if (!disabledFirstSeenAt) {
           disabledFirstSeenAt = Date.now();
         }
-        if (!isLastTurn && Date.now() - disabledFirstSeenAt >= historicalDisabledGraceMs) {
-          __DEBUG__ && logger.log(`历史卡片按钮保持禁用态，停止轮询 (${meta.selector})`);
+        if (hasBobbin || hasSubagent || isLastTurn) {
+          registerPendingCard({ inst, meta, hostEl, recheck: checkAndTrigger });
+          if (scheduleRetry(200)) return;
+          // 超过快速退避窗口后交由 1.5s 守护定时器继续等待解锁
           return;
         }
-        if (scheduleRetry(120)) return;
+        if (Date.now() - disabledFirstSeenAt >= historicalDisabledGraceMs) {
+          __DEBUG__ && logger.log(`历史卡片按钮保持禁用态，停止轮询 (${meta.selector})`);
+          unregisterPendingCard(inst);
+          return;
+        }
+        if (scheduleRetry(150)) return;
         __DEBUG__ && logger.log(`按钮长期处于组件禁用态，跳过 (${meta.selector})`);
+        unregisterPendingCard(inst);
         return;
       }
       disabledFirstSeenAt = 0;
@@ -461,8 +525,15 @@ export function initAutoAllow(config: SuiteConfig): void {
         : `${meta.selector}:${turnId}:${subagentId}:${headerText}:${detailsText.slice(0, 120)}:${actionSig}`;
 
       // Defer further decisions to the user once this document reaches its limit.
-      if (processedKeys.size + inFlightKeys.size >= 200) return;
-      if (processedKeys.has(dedupKey) || inFlightKeys.has(dedupKey)) return;
+      if (processedKeys.size + inFlightKeys.size >= 200) {
+        unregisterPendingCard(inst);
+        return;
+      }
+      if (processedKeys.has(dedupKey)) {
+        unregisterPendingCard(inst);
+        return;
+      }
+      if (inFlightKeys.has(dedupKey)) return;
 
       const inspectContent = `${headerText}\n${detailsText}`;
       for (const pattern of AUTO_ALLOW_OPTIONS.blockPatterns) {
@@ -473,6 +544,7 @@ export function initAutoAllow(config: SuiteConfig): void {
             detailsText
           );
           recordProcessedKey(dedupKey);
+          unregisterPendingCard(inst);
           return;
         }
       }
@@ -481,19 +553,23 @@ export function initAutoAllow(config: SuiteConfig): void {
 
       setTimeout(() => {
         inFlightKeys.delete(dedupKey);
-        if (!config.autoAllowEnabled || processedKeys.has(dedupKey)) return;
+        if (!config.autoAllowEnabled || processedKeys.has(dedupKey)) {
+          unregisterPendingCard(inst);
+          return;
+        }
 
         if (isInstanceDetached(inst, meta, hostEl)) {
           __DEBUG__ && logger.log(
             `实例已脱离 DOM（可能发生新对话路由重挂载），放弃旧实例并等待新实例 (${meta.selector})`
           );
+          unregisterPendingCard(inst);
           return;
         }
 
         const freshActions = readSignalOrValue<ActionItem[]>(inst, 'groupedPrimaryActions');
         const freshTarget = pickTargetAction(freshActions) || targetAction;
         if (!freshTarget) {
-          scheduleRetry(120);
+          scheduleRetry(150);
           return;
         }
 
@@ -507,12 +583,14 @@ export function initAutoAllow(config: SuiteConfig): void {
           Boolean(getBobbinAction(freshTarget));
         if (!freshActive) {
           __DEBUG__ && logger.log(`延迟后卡片不再活跃，取消本次触发 (${meta.selector})`);
+          unregisterPendingCard(inst);
           return;
         }
 
         if (isActionDisabledOnInstance(inst, meta, freshTarget)) {
-          __DEBUG__ && logger.log(`延迟后目标按钮仍处于组件禁用态，继续重试 (${meta.selector})`);
-          scheduleRetry(120);
+          __DEBUG__ && logger.log(`延迟后目标按钮仍处于组件禁用态，继续等待解锁 (${meta.selector})`);
+          registerPendingCard({ inst, meta, hostEl, recheck: checkAndTrigger });
+          scheduleRetry(200);
           return;
         }
 
@@ -537,20 +615,24 @@ export function initAutoAllow(config: SuiteConfig): void {
           const accepted =
             !meta.disabledMethodKey ||
             isActionDisabledOnInstance(inst, meta, freshTarget) ||
-            attempts >= 2;
+            attempts >= 5;
 
           if (accepted) {
             recordProcessedKey(dedupKey);
+            unregisterPendingCard(inst);
           } else {
-            __DEBUG__ && logger.log(`确认调用未立即生效，稍后重试 (${meta.selector})`);
-            scheduleRetry(150);
+            __DEBUG__ && logger.log(`确认调用未立即生效（第 ${attempts} 次），稍后重试 (${meta.selector})`);
+            registerPendingCard({ inst, meta, hostEl, recheck: checkAndTrigger });
+            scheduleRetry(300 * attempts);
           }
         } catch (err) {
           __DEBUG__ && logger.warn('调用确认方法失败：', err);
-          if (attempts >= 2) {
+          if (attempts >= 5) {
             recordProcessedKey(dedupKey);
+            unregisterPendingCard(inst);
           } else {
-            scheduleRetry(150);
+            registerPendingCard({ inst, meta, hostEl, recheck: checkAndTrigger });
+            scheduleRetry(300 * attempts);
           }
         }
       }, AUTO_ALLOW_OPTIONS.delayMs);
@@ -594,6 +676,7 @@ export function initAutoAllow(config: SuiteConfig): void {
 
     scanExistingDomInstances(Ctor, meta);
     setTimeout(() => scanExistingDomInstances(Ctor, meta), 150);
+    setTimeout(() => scanExistingDomInstances(Ctor, meta), 600);
   }
 
   function installDomFallbackObserver(): void {
@@ -603,6 +686,7 @@ export function initAutoAllow(config: SuiteConfig): void {
       document.getElementsByTagName(tag)
     );
     let scanTimer: ReturnType<typeof setTimeout> | null = null;
+    let pendingLViewRetries = 0;
 
     const hasUnhandledCard = (): boolean => {
       for (const col of liveCollections) {
@@ -625,24 +709,18 @@ export function initAutoAllow(config: SuiteConfig): void {
           }
         }
       }
-      if (anyPendingLView) {
-        scanTimer = setTimeout(() => {
-          scanTimer = null;
-          if (!config.autoAllowEnabled) return;
-          for (const col of liveCollections) {
-            for (let i = 0; i < col.length; i++) {
-              const el = col[i];
-              if (!handledElements.has(el)) {
-                extractAndHandleElement(el);
-              }
-            }
-          }
-        }, 120);
+      if (anyPendingLView && pendingLViewRetries < 10) {
+        pendingLViewRetries += 1;
+        const nextDelay = Math.min(150 * pendingLViewRetries, 1000);
+        scanTimer = setTimeout(runDomScan, nextDelay);
+      } else if (!anyPendingLView) {
+        pendingLViewRetries = 0;
       }
     };
 
     const scheduleDomScan = () => {
       if (scanTimer !== null) return;
+      pendingLViewRetries = 0;
       scanTimer = setTimeout(runDomScan, 150);
     };
 
