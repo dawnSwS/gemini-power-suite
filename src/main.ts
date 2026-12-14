@@ -38,6 +38,14 @@ function bootstrap(): void {
   );
 
   registerMenu(
+    `发送对话强制 NEON 模型：${config.forceNeonOnSend ? '✅ 已开启' : '⏸️ 已关闭'}（点击切换）`,
+    () => {
+      pageWin.__GEMINI_BLOCKER__?.setForceNeonOnSend(!config.forceNeonOnSend);
+      location.reload();
+    }
+  );
+
+  registerMenu(
     `切换历史会话保持锁定：${config.blockReason5 ? '✅ 已开启' : '⏸️ 已关闭'}`,
     () => {
       pageWin.__GEMINI_BLOCKER__?.setBlockReason5(!config.blockReason5);
@@ -72,6 +80,7 @@ function bootstrap(): void {
     modules: {
       autoAllow: config.autoAllowEnabled,
       downgradeBlocker: config.guardEnabled,
+      forceNeonOnSend: config.forceNeonOnSend,
       uploadShortcut: config.uploadShortcutEnabled,
       forceEdit: config.forceEditEnabled,
     },

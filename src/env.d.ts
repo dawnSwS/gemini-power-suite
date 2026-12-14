@@ -10,6 +10,7 @@ export interface GeminiWindow extends Window {
     status: () => Record<string, unknown>;
     toggle: () => void;
     setBlockReason5: (v: boolean) => void;
+    setForceNeonOnSend: (v: boolean) => void;
     exportLogs: () => string;
   };
   __GEMINI_POWER_SUITE__?: {

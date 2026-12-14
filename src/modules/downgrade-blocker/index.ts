@@ -1,6 +1,11 @@
 import { saveConfigValue, type SuiteConfig } from '../../core/config';
 import { pageWin } from '../../core/window';
 import { onNamespaceExport, type NamespaceObj } from '../../core/bard-namespace';
+import {
+  patchClientInfoBin,
+  rewriteProcessSessionBody,
+  rewriteProcessSessionUrlHeaders,
+} from './proto-patcher';
 
 interface ModelInfo {
   id: string;
@@ -22,6 +27,7 @@ type ExtendedXhr = XMLHttpRequest & {
 
 const ARROW_CALL_RE = /\.[a-zA-Z0-9_$]+\(\(\)=>/;
 const MODEL_ID_HEX_RE = /^[0-9a-f]{16}$/i;
+const NEON_NAME_RE = /neon/i;
 const VXUBXB_ENTRY_RE = /\["wrb\.fr","VxUbXb",".*?",null,null,null,"generic"\]/;
 const VXUBXB_CLEAN_ENTRY =
   '["wrb.fr","VxUbXb","[null,null,null,0,null,null,0,false,false]",null,null,null,"generic"]';
@@ -410,9 +416,20 @@ export function initDowngradeBlocker(config: SuiteConfig): void {
     unsubscribeExport();
   }
 
-  // ========== 协议层解析与兜底拦截 ==========
+  // ========== 协议层解析与发送对话强制 NEON Hook ==========
   function isRpcUrl(url: string, rpcId: string): boolean {
     return url.includes('rpcids=') && url.includes(rpcId);
+  }
+
+  function isProcessSessionUrl(url: string): boolean {
+    return (
+      url.includes('/v1/processSession') ||
+      url.includes('GeminiWebService/ProcessSession')
+    );
+  }
+
+  function isStreamGenerateUrl(url: string): boolean {
+    return url.includes('StreamGenerate');
   }
 
   function extractBatch(raw: string, rpcId: string): unknown {
@@ -431,16 +448,45 @@ export function initDowngradeBlocker(config: SuiteConfig): void {
     }
   }
 
+  function isNeonModelEntry(m: unknown[]): boolean {
+    const labelIndices = [1, 2, 8, 10, 16, 19];
+    for (const idx of labelIndices) {
+      const val = m[idx];
+      if (typeof val === 'string' && NEON_NAME_RE.test(val)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   function learnOtAQ7b(raw: string): void {
     const data = extractBatch(raw, 'otAQ7b');
     if (!Array.isArray(data) || !Array.isArray(data[15])) return;
     for (const m of data[15] as unknown[]) {
       if (Array.isArray(m) && typeof m[0] === 'string') {
+        const title = String(m[2] || m[1] || m[0]);
+        const category =
+          typeof m[17] === 'string' || typeof m[17] === 'number' ? m[17] : null;
         state.models.set(m[0], {
           id: m[0],
-          title: String(m[2] || m[1] || m[0]),
-          category: typeof m[17] === 'string' || typeof m[17] === 'number' ? m[17] : null,
+          title,
+          category,
         });
+
+        if (isNeonModelEntry(m)) {
+          const nextCat = typeof m[17] === 'number' ? m[17] : config.neonCategory;
+          if (config.neonModelId !== m[0] || config.neonCategory !== nextCat) {
+            config.neonModelId = m[0];
+            config.neonCategory = nextCat;
+            saveConfigValue('neonModelId', config.neonModelId);
+            saveConfigValue('neonCategory', config.neonCategory);
+            log('NEON_MODEL_LEARNED', {
+              id: m[0],
+              title,
+              category: nextCat,
+            });
+          }
+        }
       }
     }
     if (config.lockedModelId && config.lockedCategory === null) {
@@ -507,7 +553,20 @@ export function initDowngradeBlocker(config: SuiteConfig): void {
   }
 
   function guardHeader(val: string, url: string): string {
-    if (!config.guardEnabled || !config.lockedModelId) return val;
+    const forceSendNeon = config.forceNeonOnSend && isStreamGenerateUrl(url);
+    const targetModelId = forceSendNeon
+      ? config.neonModelId
+      : config.guardEnabled
+        ? config.lockedModelId
+        : null;
+    const targetCategory = forceSendNeon
+      ? config.neonCategory
+      : config.guardEnabled
+        ? config.lockedCategory
+        : null;
+
+    if (!targetModelId) return val;
+
     try {
       const arr = JSON.parse(val) as unknown[];
       if (!Array.isArray(arr)) return val;
@@ -516,26 +575,26 @@ export function initDowngradeBlocker(config: SuiteConfig): void {
       const fromModel = arr[4];
       const fromCat = arr[14];
 
-      if (isKnownModelId(arr[4]) && arr[4] !== config.lockedModelId) {
-        arr[4] = config.lockedModelId;
+      if (isKnownModelId(arr[4]) && arr[4] !== targetModelId) {
+        arr[4] = targetModelId;
         changed = true;
       }
 
       if (
-        config.lockedCategory !== null &&
+        targetCategory !== null &&
         arr[14] !== undefined &&
         arr[14] !== null &&
-        arr[14] !== 0 &&
-        typeof arr[14] === typeof config.lockedCategory &&
-        arr[14] !== config.lockedCategory
+        (forceSendNeon || arr[14] !== 0) &&
+        typeof arr[14] === typeof targetCategory &&
+        arr[14] !== targetCategory
       ) {
-        arr[14] = config.lockedCategory;
+        arr[14] = targetCategory;
         changed = true;
       }
 
       if (changed) {
         log(
-          'HEADER_REWRITTEN',
+          forceSendNeon ? 'SEND_STREAM_HEADER_REWRITTEN' : 'HEADER_REWRITTEN',
           {
             url,
             fromModel,
@@ -551,6 +610,85 @@ export function initDowngradeBlocker(config: SuiteConfig): void {
       // ignore invalid JSON header
     }
     return val;
+  }
+
+  function guardBinHeader(val: string, url: string): string {
+    if (!config.forceNeonOnSend) return val;
+    if (!isProcessSessionUrl(url) && !isStreamGenerateUrl(url)) return val;
+
+    const patched = patchClientInfoBin(val, config.neonModelId, config.neonCategory);
+    if (patched && patched.changed) {
+      log(
+        'SEND_BIN_HEADER_REWRITTEN',
+        {
+          url,
+          fromModel: patched.fromModel,
+          toModel: config.neonModelId,
+          fromCat: patched.fromCategory,
+          toCat: config.neonCategory,
+        },
+        true
+      );
+      return patched.value;
+    }
+    return val;
+  }
+
+  function guardProcessSessionUrl(urlStr: string): { url: string; changed: boolean } {
+    if (!config.forceNeonOnSend || !isProcessSessionUrl(urlStr)) {
+      return { url: urlStr, changed: false };
+    }
+    const res = rewriteProcessSessionUrlHeaders(
+      urlStr,
+      config.neonModelId,
+      config.neonCategory
+    );
+    if (res.changed) {
+      log(
+        'SEND_SESSION_URL_REWRITTEN',
+        {
+          fromModel: res.fromModel,
+          toModel: config.neonModelId,
+          fromCat: res.fromCategory,
+          toCat: config.neonCategory,
+        },
+        true
+      );
+    }
+    return { url: res.url, changed: res.changed };
+  }
+
+  function guardProcessSessionBody(
+    body: Document | XMLHttpRequestBodyInit | BodyInit | null | undefined,
+    url: string
+  ): { body: typeof body; changed: boolean } {
+    if (!config.forceNeonOnSend || !isProcessSessionUrl(url)) {
+      return { body, changed: false };
+    }
+
+    let rawStr: string | null = null;
+    if (typeof body === 'string') {
+      rawStr = body;
+    } else if (body instanceof URLSearchParams) {
+      rawStr = body.toString();
+    }
+    if (rawStr === null) return { body, changed: false };
+
+    const res = rewriteProcessSessionBody(rawStr, config.neonModelId, config.neonCategory);
+    if (res.changed) {
+      log(
+        'SEND_SESSION_BODY_REWRITTEN',
+        {
+          fromModel: res.fromModel,
+          toModel: config.neonModelId,
+          fromCat: res.fromCategory,
+          toCat: config.neonCategory,
+        },
+        true
+      );
+      return { body: res.body, changed: true };
+    }
+    return { body, changed: false };
   }
 
   // Hook XHR
@@ -622,7 +760,14 @@ export function initDowngradeBlocker(config: SuiteConfig): void {
     url: string | URL,
     ...rest: unknown[]
   ) {
-    this.__gb_url = String(url || '');
+    let urlStr = String(url || '');
+    const rewritten = guardProcessSessionUrl(urlStr);
+    if (rewritten.changed) {
+      urlStr = rewritten.url;
+      url = url instanceof URL ? new URL(rewritten.url) : rewritten.url;
+    }
+
+    this.__gb_url = urlStr;
     this.__gb_isVxUbXb = false;
     sanitizedXhrCache.delete(this);
     const result = (origOpen as Function).call(this, method, url, ...rest);
@@ -631,8 +776,11 @@ export function initDowngradeBlocker(config: SuiteConfig): void {
   };
 
   xhrProto.setRequestHeader = function (this: ExtendedXhr, k: string, v: string) {
-    if (String(k).toLowerCase() === 'x-goog-ext-525001261-jspb') {
+    const lower = String(k).toLowerCase();
+    if (lower === 'x-goog-ext-525001261-jspb') {
       v = guardHeader(v, this.__gb_url || '');
+    } else if (lower === 'x-goog-ext-525001261-bin') {
+      v = guardBinHeader(v, this.__gb_url || '');
     }
     return origSetHeader.call(this, k, v);
   };
@@ -642,6 +790,12 @@ export function initDowngradeBlocker(config: SuiteConfig): void {
     body?: Document | XMLHttpRequestBodyInit | null
   ) {
     const url = this.__gb_url || '';
+
+    const sessionRes = guardProcessSessionBody(body, url);
+    if (sessionRes.changed) {
+      body = sessionRes.body as XMLHttpRequestBodyInit;
+    }
+
     if (
       config.guardEnabled &&
       config.lockedModelId &&
@@ -683,60 +837,99 @@ export function initDowngradeBlocker(config: SuiteConfig): void {
   // Hook fetch（非目标请求零分配直接透传）
   const origFetch = pageWin.fetch;
   if (typeof origFetch === 'function') {
-    const TARGET_HEADER = 'x-goog-ext-525001261-jspb';
+    const TARGET_JSPB_HEADER = 'x-goog-ext-525001261-jspb';
+    const TARGET_BIN_HEADER = 'x-goog-ext-525001261-bin';
+
+    const hasTargetHeader = (hdrs: HeadersInit): boolean => {
+      if (hdrs instanceof Headers) {
+        return hdrs.has(TARGET_JSPB_HEADER) || hdrs.has(TARGET_BIN_HEADER);
+      }
+      if (Array.isArray(hdrs)) {
+        for (let i = 0; i < hdrs.length; i++) {
+          const k = hdrs[i][0].toLowerCase();
+          if (k === TARGET_JSPB_HEADER || k === TARGET_BIN_HEADER) return true;
+        }
+        return false;
+      }
+      for (const k in hdrs) {
+        const lower = k.toLowerCase();
+        if (lower === TARGET_JSPB_HEADER || lower === TARGET_BIN_HEADER) return true;
+      }
+      return false;
+    };
+
+    const rewriteHeadersObj = (h: Headers, url: string): boolean => {
+      let modified = false;
+      const jspbVal = h.get(TARGET_JSPB_HEADER);
+      if (jspbVal !== null) {
+        const nextJspb = guardHeader(jspbVal, url);
+        if (nextJspb !== jspbVal) {
+          h.set(TARGET_JSPB_HEADER, nextJspb);
+          modified = true;
+        }
+      }
+      const binVal = h.get(TARGET_BIN_HEADER);
+      if (binVal !== null) {
+        const nextBin = guardBinHeader(binVal, url);
+        if (nextBin !== binVal) {
+          h.set(TARGET_BIN_HEADER, nextBin);
+          modified = true;
+        }
+      }
+      return modified;
+    };
+
     pageWin.fetch = function (
       this: unknown,
       input: RequestInfo | URL,
       init?: RequestInit
     ): Promise<Response> {
-      const url =
+      let url =
         typeof input === 'string'
           ? input
           : input instanceof URL
             ? input.href
             : input?.url || '';
 
-      if (config.guardEnabled && config.lockedModelId) {
+      const urlRewritten = guardProcessSessionUrl(url);
+      if (urlRewritten.changed) {
+        url = urlRewritten.url;
+        if (typeof input === 'string') {
+          input = url;
+        } else if (input instanceof URL) {
+          input = new URL(url);
+        } else if (input instanceof Request) {
+          input = new Request(url, input);
+        }
+      }
+
+      if (init?.body !== undefined) {
+        const bodyRes = guardProcessSessionBody(init.body, url);
+        if (bodyRes.changed) {
+          init = { ...init, body: bodyRes.body as BodyInit };
+        }
+      }
+
+      const shouldCheckHeaders =
+        (config.guardEnabled && Boolean(config.lockedModelId)) ||
+        (config.forceNeonOnSend && (isProcessSessionUrl(url) || isStreamGenerateUrl(url)));
+
+      if (shouldCheckHeaders) {
         const hdrs = init?.headers;
         if (hdrs) {
-          let needsCheck = false;
-          if (hdrs instanceof Headers) {
-            needsCheck = hdrs.has(TARGET_HEADER);
-          } else if (Array.isArray(hdrs)) {
-            for (let i = 0; i < hdrs.length; i++) {
-              if (hdrs[i][0].toLowerCase() === TARGET_HEADER) {
-                needsCheck = true;
-                break;
-              }
-            }
-          } else {
-            for (const k in hdrs) {
-              if (k.toLowerCase() === TARGET_HEADER) {
-                needsCheck = true;
-                break;
-              }
-            }
-          }
-          if (needsCheck) {
+          if (hasTargetHeader(hdrs)) {
             const h = new Headers(hdrs);
-            const headerVal = h.get(TARGET_HEADER);
-            if (headerVal !== null) {
-              const nextVal = guardHeader(headerVal, url);
-              if (nextVal !== headerVal) {
-                h.set(TARGET_HEADER, nextVal);
-                init = { ...init, headers: h };
-              }
-            }
-          }
-        } else if (input instanceof Request && input.headers.has(TARGET_HEADER)) {
-          const headerVal = input.headers.get(TARGET_HEADER);
-          if (headerVal !== null) {
-            const nextVal = guardHeader(headerVal, url);
-            if (nextVal !== headerVal) {
-              const h = new Headers(input.headers);
-              h.set(TARGET_HEADER, nextVal);
+            if (rewriteHeadersObj(h, url)) {
               init = { ...init, headers: h };
             }
+          }
+        } else if (
+          input instanceof Request &&
+          (input.headers.has(TARGET_JSPB_HEADER) || input.headers.has(TARGET_BIN_HEADER))
+        ) {
+          const h = new Headers(input.headers);
+          if (rewriteHeadersObj(h, url)) {
+            init = { ...init, headers: h };
           }
         }
       }
@@ -771,6 +964,9 @@ export function initDowngradeBlocker(config: SuiteConfig): void {
     status: () => ({
       enabled: config.guardEnabled,
       blockReason5: config.blockReason5,
+      forceNeonOnSend: config.forceNeonOnSend,
+      neonModelId: config.neonModelId,
+      neonCategory: config.neonCategory,
       lockedModelId: config.lockedModelId,
       lockedCategory: config.lockedCategory,
       lockedTitle: config.lockedModelId
@@ -789,6 +985,11 @@ export function initDowngradeBlocker(config: SuiteConfig): void {
       config.blockReason5 = !!v;
       saveConfigValue('blockReason5', config.blockReason5);
       log('SET_BLOCK_REASON_5', { blockReason5: config.blockReason5 });
+    },
+    setForceNeonOnSend: (v: boolean) => {
+      config.forceNeonOnSend = !!v;
+      saveConfigValue('forceNeonOnSend', config.forceNeonOnSend);
+      log('SET_FORCE_NEON_ON_SEND', { forceNeonOnSend: config.forceNeonOnSend });
     },
     exportLogs: () => {
       const status = pageWin.__GEMINI_BLOCKER__?.status();
