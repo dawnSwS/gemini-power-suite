@@ -27,6 +27,7 @@ interface ConfirmationCardMeta extends IvyComponentMeta {
   factoryKey: string;
   confirmMethodKey: string;
   disabledMethodKey: string | null;
+  agentAuthPropKey: string | null;
 }
 
 interface RawConfirmationResult {
@@ -91,6 +92,39 @@ function findBobbinKey(rawResult: RawConfirmationResult | null | undefined): str
     }
   }
   return null;
+}
+
+function getCollapsedDetails(
+  inst: Record<string, unknown>,
+  rawResult: RawConfirmationResult | null | undefined
+): Array<{ headerText?: string; bodyText?: string }> {
+  const direct =
+    readSignalOrValue<Array<{ headerText?: string; bodyText?: string }>>(
+      inst,
+      'collapsedDetails'
+    ) || rawResult?.collapsedDetails;
+  if (Array.isArray(direct) && direct.length > 0) return direct;
+
+  if (rawResult && typeof rawResult === 'object') {
+    for (const val of Object.values(rawResult)) {
+      if (
+        Array.isArray(val) &&
+        val.length > 0 &&
+        val.every(
+          (item) =>
+            item &&
+            typeof item === 'object' &&
+            (typeof (item as { bodyText?: unknown }).bodyText === 'string' ||
+              typeof (item as { headerText?: unknown }).headerText === 'string') &&
+            typeof (item as { label?: unknown }).label !== 'string'
+        )
+      ) {
+        return val as Array<{ headerText?: string; bodyText?: string }>;
+      }
+    }
+  }
+
+  return [];
 }
 
 function lViewContainsInstance(
@@ -164,24 +198,42 @@ export function initAutoAllow(config: SuiteConfig): void {
   function findConfirmMethodKey(Ctor: Function): string | null {
     const proto = Ctor.prototype as Record<string, unknown> | undefined;
     if (!proto) return null;
-    const protoKeys = Object.getOwnPropertyNames(proto);
 
-    for (const key of protoKeys) {
+    const methodSources: Array<{ key: string; src: string }> = [];
+    for (const key of Object.getOwnPropertyNames(proto)) {
       if (key === 'constructor') continue;
       const fn = proto[key];
       if (typeof fn !== 'function') continue;
-      const src = Function.prototype.toString.call(fn);
+      methodSources.push({ key, src: Function.prototype.toString.call(fn) });
+    }
+
+    // 1. 旧版特征（保留向后兼容）
+    for (const { key, src } of methodSources) {
       if (src.includes('userQuery') && src.includes('requiresAgentAuthentication')) {
         return key;
       }
     }
 
-    for (const key of protoKeys) {
-      if (key === 'constructor') continue;
-      const fn = proto[key];
-      if (typeof fn !== 'function') continue;
-      const src = Function.prototype.toString.call(fn);
-      if (src.includes('userQuery') && src.includes('isDisabled') && src.includes('output')) {
+    // 2. 新版特征（requiresAgentAuthentication 被混淆为短字段名，isDisabled 抽离到独立禁用判断方法）
+    for (const { key, src } of methodSources) {
+      if (
+        src.includes('userQuery') &&
+        src.includes('output') &&
+        (src.includes('groupedPrimaryActions') || src.includes('.emit('))
+      ) {
+        return key;
+      }
+    }
+
+    // 3. 通用回退特征
+    for (const { key, src } of methodSources) {
+      if (
+        src.includes('userQuery') &&
+        src.includes('output') &&
+        (src.includes('isDisabled') ||
+          src.includes('isLastTurn') ||
+          src.includes('subagentConversationId'))
+      ) {
         return key;
       }
     }
@@ -215,6 +267,44 @@ export function initAutoAllow(config: SuiteConfig): void {
     return null;
   }
 
+  function findAgentAuthPropKey(
+    Ctor: Function,
+    confirmMethodKey: string,
+    cmpDef: IvyComponentMeta['cmpDef']
+  ): string | null {
+    const proto = Ctor.prototype as Record<string, unknown> | undefined;
+    const confirmFn = proto?.[confirmMethodKey];
+    if (typeof confirmFn !== 'function') return null;
+
+    const src = Function.prototype.toString.call(confirmFn);
+    const resultKey = getInputPropName(cmpDef, 'remyConfirmationCardResult');
+
+    if (resultKey) {
+      const escaped = resultKey.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const exactMatch = src.match(
+        new RegExp(
+          `this\\.${escaped}\\(\\)\\.([A-Za-z0-9_$]+)\\s*&&\\s*this\\.groupedPrimaryActions\\(\\)\\.includes\\(`
+        )
+      );
+      if (exactMatch) return exactMatch[1];
+    }
+
+    const genericMatch = src.match(
+      /this\.[A-Za-z0-9_$]+\(\)\.([A-Za-z0-9_$]+)\s*&&\s*this\.groupedPrimaryActions\(\)\.includes\(/
+    );
+    return genericMatch ? genericMatch[1] : null;
+  }
+
+  function requiresAgentAuth(
+    rawResult: RawConfirmationResult | null | undefined,
+    meta: ConfirmationCardMeta
+  ): boolean {
+    if (!rawResult || typeof rawResult !== 'object') return false;
+    if (rawResult.requiresAgentAuthentication) return true;
+    if (meta.agentAuthPropKey && Boolean(rawResult[meta.agentAuthPropKey])) return true;
+    return false;
+  }
+
   function resolveMetaForCtor(Ctor: Function): ConfirmationCardMeta | null {
     const cached = ctorMetaMap.get(Ctor);
     if (cached) return cached;
@@ -230,6 +320,7 @@ export function initAutoAllow(config: SuiteConfig): void {
       factoryKey: baseMeta.factoryKey,
       confirmMethodKey,
       disabledMethodKey: findDisabledMethodKey(Ctor, confirmMethodKey),
+      agentAuthPropKey: findAgentAuthPropKey(Ctor, confirmMethodKey, baseMeta.cmpDef),
     };
     ctorMetaMap.set(Ctor, meta);
     return meta;
@@ -432,7 +523,7 @@ export function initAutoAllow(config: SuiteConfig): void {
         ? readSignalOrValue<RawConfirmationResult>(inst, resultKey)
         : null;
 
-      if (AUTO_ALLOW_OPTIONS.skipAgentAuth && rawResult?.requiresAgentAuthentication) {
+      if (AUTO_ALLOW_OPTIONS.skipAgentAuth && requiresAgentAuth(rawResult, meta)) {
         __DEBUG__ && logger.warn('检测到需要账号/密码授权的操作卡片，按安全策略跳过自动允许。');
         unregisterPendingCard(inst);
         return;
@@ -500,19 +591,12 @@ export function initAutoAllow(config: SuiteConfig): void {
         rawResult?.headerText ||
         ''
       ).trim();
-      const detailsArr =
-        readSignalOrValue<Array<{ headerText?: string; bodyText?: string }>>(
-          inst,
-          'collapsedDetails'
-        ) ||
-        rawResult?.collapsedDetails ||
-        [];
-      const detailsText = Array.isArray(detailsArr)
-        ? detailsArr
-            .map((d) => `${d?.headerText || ''} ${d?.bodyText || ''}`)
-            .join('\n')
-            .trim()
-        : '';
+      const bodyText = (rawResult?.bodyText || '').trim();
+      const detailsArr = getCollapsedDetails(inst, rawResult);
+      const detailsText = detailsArr
+        .map((d) => `${d?.headerText || ''} ${d?.bodyText || ''}`)
+        .join('\n')
+        .trim();
 
       const bobbinKey = findBobbinKey(rawResult);
       const turnId = turn?.response?.turnId || '';
@@ -535,7 +619,7 @@ export function initAutoAllow(config: SuiteConfig): void {
       }
       if (inFlightKeys.has(dedupKey)) return;
 
-      const inspectContent = `${headerText}\n${detailsText}`;
+      const inspectContent = `${headerText}\n${bodyText}\n${detailsText}`;
       for (const pattern of AUTO_ALLOW_OPTIONS.blockPatterns) {
         if (pattern.test(inspectContent)) {
           __DEBUG__ && logger.warn(
@@ -671,7 +755,7 @@ export function initAutoAllow(config: SuiteConfig): void {
     }
 
     __DEBUG__ && logger.log(
-      `成功 Hook 组件 <${meta.selector}> (export=${exportName}, factory=${meta.factoryKey}, confirmMethod=${meta.confirmMethodKey}, disabledMethod=${meta.disabledMethodKey})`
+      `成功 Hook 组件 <${meta.selector}> (export=${exportName}, factory=${meta.factoryKey}, confirmMethod=${meta.confirmMethodKey}, disabledMethod=${meta.disabledMethodKey}, agentAuthProp=${meta.agentAuthPropKey})`
     );
 
     scanExistingDomInstances(Ctor, meta);
